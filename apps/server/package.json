@@ -1,0 +1,14 @@
+{
+  "name": "@kero/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@kero/core": "workspace:*",
+    "@kero/shared": "workspace:*"
+  },
+  "scripts": {
+    "check": "tsc",
+    "start": "node --disable-warning=ExperimentalWarning src/index.ts"
+  }
+}
