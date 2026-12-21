@@ -9,10 +9,15 @@
 - [x] **最小大脑（`packages/core`）**：极简 `Agent` 已完成（`user.said` → 查最近对话 → 调模型 → `agent.replied` → 出口发送）
 - [x] **真模型 + 入口（`apps/server`）**：接入讯飞星辰 MaaS DeepSeek + 命令行聊天入口，实测闭环跑通
 
+## 阶段二：收事件接口 + Windows 观察器（代码已完成）
+- [x] `apps/server/src/server.ts`：HTTP 接口（`GET /health`、`POST /events`、`GET /events`），实测通过
+- [x] `apps/desktop`：Windows 观察器（`win32.ts` + `observer.ts` + `index.ts`），变化才记、默认忽略密码管理器、断连短暂缓冲
+
 ## 启动命令
-`pnpm --filter @kero/server chat`
+- 聊天：`pnpm --filter @kero/server chat`
+- 事件服务：`pnpm --filter @kero/server serve`
+- 观察器：`pnpm --filter @kero/desktop observe`
 
 ## 下一步可选（往闭环上挂什么）
-- Windows 观察器（`window.focused` / `user.idle`）
-- 后台主动思考循环
-- 桌宠前端
+- 活动摘要 + 日报 / 后台主动思考循环
+- 桌宠前端（Electron 透明置顶窗口）
