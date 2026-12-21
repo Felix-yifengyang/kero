@@ -8,3 +8,4 @@ export {
   type EventErrorHandler,
   type EventHandler,
 } from './event-bus.ts';
+export { createQueryTool } from './tools/query.ts';

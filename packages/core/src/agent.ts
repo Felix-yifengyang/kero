@@ -1,4 +1,12 @@
-import type { Channel, ChatMessage, KeroEvent, ModelProvider } from '@kero/shared';
+import type {
+  Channel,
+  ChatMessage,
+  KeroEvent,
+  ModelProvider,
+  Tool,
+  ToolCall,
+  ToolDefinition,
+} from '@kero/shared';
 import type { EventBus } from './event-bus.ts';
 
 export interface AgentOptions {
@@ -8,11 +16,17 @@ export interface AgentOptions {
   readonly systemPrompt?: string;
   /** 最多带入最近多少条历史对话（不含当前这句），默认 20 */
   readonly historyLimit?: number;
+  /** 可供模型调用的原子工具列表 */
+  readonly tools?: readonly Tool[];
+  /** 单次回复最多允许几轮工具调用，防止死循环，默认 5 */
+  readonly maxToolSteps?: number;
 }
 
 const DEFAULT_HISTORY_LIMIT = 20;
+const DEFAULT_MAX_TOOL_STEPS = 5;
 const USER_SAID = 'user.said';
 const AGENT_REPLIED = 'agent.replied';
+const TOOL_CALLED = 'tool.called';
 
 function extractText(event: KeroEvent): string | undefined {
   if (typeof event.data !== 'object' || event.data === null || !('text' in event.data)) {
@@ -22,13 +36,16 @@ function extractText(event: KeroEvent): string | undefined {
   return typeof text === 'string' ? text : undefined;
 }
 
-/** 极简 Agent：收输入 → 落库 → 查最近对话 → 调模型 → 回复并落库。 */
+/** 极简 Agent：收输入 → 落库 → 查历史 → 调模型（按需循环调工具）→ 回复并落库。 */
 export class Agent {
   private readonly bus: EventBus;
   private readonly model: ModelProvider;
   private readonly channel: Channel;
   private readonly systemPrompt: string | undefined;
   private readonly historyLimit: number;
+  private readonly tools: Map<string, Tool>;
+  private readonly toolDefinitions: ToolDefinition[];
+  private readonly maxToolSteps: number;
 
   constructor(options: AgentOptions) {
     this.bus = options.bus;
@@ -36,6 +53,21 @@ export class Agent {
     this.channel = options.channel;
     this.systemPrompt = options.systemPrompt;
     this.historyLimit = Math.max(0, Math.floor(options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
+    this.maxToolSteps = Math.max(0, Math.floor(options.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS));
+    this.tools = new Map();
+    this.toolDefinitions = [];
+
+    for (const tool of options.tools ?? []) {
+      if (this.tools.has(tool.name)) {
+        throw new Error(`重复的工具名：${tool.name}`);
+      }
+      this.tools.set(tool.name, tool);
+      this.toolDefinitions.push({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      });
+    }
   }
 
   async handleMessage(text: string, source = 'user'): Promise<string> {
@@ -52,7 +84,7 @@ export class Agent {
     }
     messages.push(...history, { role: 'user', content: text });
 
-    const reply = await this.model.chat(messages);
+    const reply = await this.runModelLoop(messages, userEvent.id);
 
     await this.bus.emit({
       type: AGENT_REPLIED,
@@ -62,6 +94,73 @@ export class Agent {
     });
     await this.channel.send(reply);
     return reply;
+  }
+
+  private async runModelLoop(messages: ChatMessage[], causeId: string): Promise<string> {
+    const chatOptions =
+      this.toolDefinitions.length > 0 ? { tools: this.toolDefinitions } : undefined;
+
+    for (let step = 0; step < this.maxToolSteps; step++) {
+      const result = await this.model.chat(messages, chatOptions);
+      const calls = result.toolCalls;
+      if (!calls || calls.length === 0) {
+        return result.content;
+      }
+
+      messages.push({
+        role: 'assistant',
+        content: result.content,
+        toolCalls: calls,
+      });
+
+      for (const call of calls) {
+        const content = await this.executeToolCall(call, causeId);
+        messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          name: call.name,
+          content,
+        });
+      }
+    }
+
+    // 达到最大工具步数后，不带工具做一次收尾总结，确保给用户人话回复。
+    const final = await this.model.chat(messages);
+    return final.content;
+  }
+
+  private async executeToolCall(call: ToolCall, causeId: string): Promise<string> {
+    const tool = this.tools.get(call.name);
+    if (!tool) {
+      const error = `未知工具：${call.name}`;
+      await this.bus.emit({
+        type: TOOL_CALLED,
+        source: 'kero-agent',
+        data: { name: call.name, args: call.args, ok: false, error },
+        cause: causeId,
+      });
+      return `错误：${error}`;
+    }
+
+    try {
+      const output = await tool.execute(call.args);
+      await this.bus.emit({
+        type: TOOL_CALLED,
+        source: 'kero-agent',
+        data: { name: call.name, args: call.args, ok: true },
+        cause: causeId,
+      });
+      return output;
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err.message : String(err);
+      await this.bus.emit({
+        type: TOOL_CALLED,
+        source: 'kero-agent',
+        data: { name: call.name, args: call.args, ok: false, error },
+        cause: causeId,
+      });
+      return `错误：${error}`;
+    }
   }
 
   private async loadHistory(excludeId: string): Promise<ChatMessage[]> {

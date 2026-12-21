@@ -13,11 +13,17 @@
 - [x] `apps/server/src/server.ts`：HTTP 接口（`GET /health`、`POST /events`、`GET /events`），实测通过
 - [x] `apps/desktop`：Windows 观察器（`win32.ts` + `observer.ts` + `index.ts`），变化才记、默认忽略密码管理器、断连短暂缓冲
 
+## 阶段三：地基 —— 工具调用循环 + 5 个原子工具（已实测通过）
+- [x] `packages/shared/src/tools.ts` + `contracts.ts`：`Tool` 契约与 `toolCalls` 消息格式
+- [x] `packages/core/src/agent.ts` + `apps/server/src/deepseek.ts`：工具调用循环（默认最多 5 轮，调用记 `tool.called`）
+- [x] 5 个原子工具：`query`（`packages/core/src/tools/query.ts`）、`read` / `write` / `edit` / `search`（`apps/server/src/tools/`），文件操作锁死在 `data/` 内
+
 ## 启动命令
 - 聊天：`pnpm --filter @kero/server chat`
 - 事件服务：`pnpm --filter @kero/server serve`
 - 观察器：`pnpm --filter @kero/desktop observe`
 
 ## 下一步可选（往闭环上挂什么）
-- 活动摘要 + 日报 / 后台主动思考循环
+- 后台主动思考循环（定时醒来自己判断要不要说话）
+- 长期记忆与上下文拼装（升级“捞 20 条”）
 - 桌宠前端（Electron 透明置顶窗口）

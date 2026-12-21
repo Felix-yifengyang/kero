@@ -9,8 +9,10 @@ export type {
   Channel,
   ChatMessage,
   ChatOptions,
+  ChatResult,
   EmitEvent,
   EventStore,
   ModelProvider,
   Source,
 } from './contracts.ts';
+export type { Tool, ToolCall, ToolDefinition } from './tools.ts';
