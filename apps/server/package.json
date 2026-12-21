@@ -5,10 +5,12 @@
   "type": "module",
   "dependencies": {
     "@kero/core": "workspace:*",
-    "@kero/shared": "workspace:*"
+    "@kero/shared": "workspace:*",
+    "postgres": "^4.3.0"
   },
   "scripts": {
     "check": "tsc",
-    "start": "node --disable-warning=ExperimentalWarning src/index.ts"
+    "start": "node --disable-warning=ExperimentalWarning src/index.ts",
+    "chat": "node --disable-warning=ExperimentalWarning src/cli.ts"
   }
 }

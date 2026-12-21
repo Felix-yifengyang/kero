@@ -22,4 +22,6 @@ export interface EventQuery {
   readonly since?: number;
   readonly until?: number;
   readonly limit?: number;
+  /** 排序方向，默认 `asc`（按时间正序） */
+  readonly order?: 'asc' | 'desc';
 }
