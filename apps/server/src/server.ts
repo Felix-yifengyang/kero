@@ -3,13 +3,20 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { EventBus } from '@kero/core';
-import type { EventQuery, NewEvent } from '@kero/shared';
+import { Agent, createQueryTool, EventBus, Pulse } from '@kero/core';
+import type { Channel, EventQuery, KeroEvent, NewEvent } from '@kero/shared';
+import { createDeepSeekModel } from './deepseek.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
+import { createEditTool } from './tools/edit.ts';
+import { createReadTool } from './tools/read.ts';
+import { createSearchTool } from './tools/search.ts';
+import { createWriteTool } from './tools/write.ts';
 
+const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3210;
+const SSE_PING_MS = 25_000;
 
 class HttpError extends Error {
   readonly status: number;
@@ -21,7 +28,7 @@ class HttpError extends Error {
 }
 
 function loadRootEnv(): void {
-  const envPath = resolve(import.meta.dirname, '../../..', '.env');
+  const envPath = resolve(ROOT_DIR, '.env');
   if (existsSync(envPath)) {
     process.loadEnvFile(envPath);
   }
@@ -30,7 +37,7 @@ function loadRootEnv(): void {
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) {
-    throw new Error(`缺少环境变量 ${name}，请在项目根目录 .env 中配置`);
+    throw new Error(`缺少环境变量 ${name}`);
   }
   return value;
 }
@@ -87,11 +94,15 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-function parseNewEvent(body: unknown): NewEvent {
+function parseObjectBody(body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    throw new HttpError(400, '事件体必须是 JSON 对象');
+    throw new HttpError(400, '请求体必须是 JSON 对象');
   }
-  const record = body as Record<string, unknown>;
+  return body as Record<string, unknown>;
+}
+
+function parseNewEvent(body: unknown): NewEvent {
+  const record = parseObjectBody(body);
   const { type, source, data, ts, cause } = record;
 
   if (typeof type !== 'string' || !type.trim()) {
@@ -151,11 +162,27 @@ function parseEventQuery(params: URLSearchParams): EventQuery {
   };
 }
 
+function readSpokenText(event: KeroEvent): string | undefined {
+  if (typeof event.data !== 'object' || event.data === null) return undefined;
+  const record = event.data as Record<string, unknown>;
+  if (event.type === 'pulse.ran' && record['spoke'] !== true) return undefined;
+  return typeof record['text'] === 'string' ? record['text'] : undefined;
+}
+
+interface ServerDeps {
+  readonly bus: EventBus;
+  readonly agent: Agent;
+  readonly pulse: Pulse;
+  readonly clients: Set<ServerResponse>;
+  readonly token: string | undefined;
+  readonly getPulseEnabled: () => boolean;
+  readonly setPulseEnabled: (enabled: boolean) => void;
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  bus: EventBus,
-  token: string | undefined,
+  deps: ServerDeps,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const method = req.method ?? 'GET';
@@ -165,37 +192,98 @@ async function handleRequest(
     return;
   }
 
-  if (url.pathname !== '/events') {
+  const knownPaths = new Set(['/events', '/chat', '/stream', '/pulse']);
+  if (!knownPaths.has(url.pathname)) {
     sendJson(res, 404, { error: 'Not Found' });
     return;
   }
 
-  if (!checkAuth(req, token)) {
+  if (!checkAuth(req, deps.token)) {
     sendJson(res, 401, { error: 'Unauthorized' });
     return;
   }
 
-  if (method === 'POST') {
-    const body = await readJsonBody(req);
-    const event = parseNewEvent(body);
-    const saved = await bus.emit(event);
-    sendJson(res, 201, saved);
+  if (url.pathname === '/events') {
+    if (method === 'POST') {
+      const event = parseNewEvent(await readJsonBody(req));
+      const saved = await deps.bus.emit(event);
+      sendJson(res, 201, saved);
+      return;
+    }
+    if (method === 'GET') {
+      const events = await deps.bus.query(parseEventQuery(url.searchParams));
+      sendJson(res, 200, { events });
+      return;
+    }
+    sendJson(res, 405, { error: 'Method Not Allowed' });
     return;
   }
 
-  if (method === 'GET') {
-    const filter = parseEventQuery(url.searchParams);
-    const events = await bus.query(filter);
-    sendJson(res, 200, { events });
+  if (url.pathname === '/chat') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: 'Method Not Allowed' });
+      return;
+    }
+    const record = parseObjectBody(await readJsonBody(req));
+    const text = record['text'];
+    const source = record['source'];
+    if (typeof text !== 'string' || !text.trim()) {
+      throw new HttpError(400, 'text 必须是非空字符串');
+    }
+    if (source !== undefined && (typeof source !== 'string' || !source.trim())) {
+      throw new HttpError(400, 'source 必须是非空字符串');
+    }
+    const reply = await deps.agent.handleMessage(
+      text.trim(),
+      typeof source === 'string' ? source.trim() : 'user',
+    );
+    sendJson(res, 200, { reply });
     return;
   }
 
-  sendJson(res, 405, { error: 'Method Not Allowed' });
+  if (url.pathname === '/pulse') {
+    if (method === 'GET') {
+      sendJson(res, 200, { enabled: deps.getPulseEnabled() });
+      return;
+    }
+    if (method === 'POST') {
+      const record = parseObjectBody(await readJsonBody(req));
+      const enabled = record['enabled'];
+      if (typeof enabled !== 'boolean') {
+        throw new HttpError(400, 'enabled 必须是布尔值');
+      }
+      deps.setPulseEnabled(enabled);
+      sendJson(res, 200, { enabled: deps.getPulseEnabled() });
+      return;
+    }
+    sendJson(res, 405, { error: 'Method Not Allowed' });
+    return;
+  }
+
+  if (method !== 'GET') {
+    sendJson(res, 405, { error: 'Method Not Allowed' });
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+  });
+  res.write(': ok\n\n');
+  deps.clients.add(res);
+  req.on('close', () => {
+    deps.clients.delete(res);
+  });
 }
 
 async function main(): Promise<void> {
   loadRootEnv();
   const databaseUrl = requireEnv('DATABASE_URL');
+  const apiKey = requireEnv('DEEPSEEK_API_KEY');
+  const modelName = process.env['DEEPSEEK_MODEL']?.trim() || undefined;
+  const baseUrl = process.env['DEEPSEEK_BASE_URL']?.trim() || undefined;
+  const dataDir = process.env['KERO_DATA_DIR']?.trim() || resolve(ROOT_DIR, 'data');
   const host = process.env['KERO_HOST']?.trim() || DEFAULT_HOST;
   const port = parsePort(process.env['KERO_PORT']?.trim());
   const token = process.env['KERO_TOKEN']?.trim() || undefined;
@@ -207,14 +295,85 @@ async function main(): Promise<void> {
 
   await initEventsTable(sql);
   const bus = new EventBus(new PostgresEventStore(sql));
+  const model = createDeepSeekModel({
+    apiKey,
+    ...(modelName ? { model: modelName } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+  });
+
+  const tools = [
+    createQueryTool(bus),
+    createReadTool(dataDir),
+    createWriteTool(dataDir),
+    createEditTool(dataDir),
+    createSearchTool(),
+  ];
+
+  // 新消息通过 EventBus 订阅统一推给 SSE，这里保持空出口避免重复发送。
+  const eventChannel: Channel = {
+    name: 'sse',
+    async send(): Promise<void> {},
+  };
+
+  const nowText = new Date().toLocaleString('zh-CN', { hour12: false });
+  const agent = new Agent({
+    bus,
+    model,
+    channel: eventChannel,
+    tools,
+    systemPrompt: [
+      `你是 Kero，简洁、自然地用中文和用户对话。启动时间：${nowText}（东八区）。`,
+      '可用工具：query（查内部事件记录）、read/write/edit（读写 data/ 目录内的文件）、search（抓取 http/https 网页正文）。',
+    ].join('\n'),
+  });
+
+  const pulse = new Pulse({
+    bus,
+    model,
+    channel: eventChannel,
+    tools,
+  });
+
+  const clients = new Set<ServerResponse>();
+  const broadcast = (event: KeroEvent): void => {
+    const text = readSpokenText(event);
+    if (text === undefined) return;
+    const frame = `data: ${JSON.stringify({ id: event.id, ts: event.ts, type: event.type, text })}\n\n`;
+    for (const client of clients) {
+      client.write(frame);
+    }
+  };
+  bus.on('agent.replied', broadcast);
+  bus.on('pulse.ran', broadcast);
+
+  const pingTimer = setInterval(() => {
+    for (const client of clients) {
+      client.write(': ping\n\n');
+    }
+  }, SSE_PING_MS);
+
+  let pulseEnabled = false;
+  const deps: ServerDeps = {
+    bus,
+    agent,
+    pulse,
+    clients,
+    token,
+    getPulseEnabled: () => pulseEnabled,
+    setPulseEnabled: (enabled: boolean) => {
+      pulseEnabled = enabled;
+      if (enabled) pulse.start();
+      else pulse.stop();
+    },
+  };
 
   const server = createServer((req, res) => {
-    handleRequest(req, res, bus, token).catch((err: unknown) => {
+    handleRequest(req, res, deps).catch((err: unknown) => {
       if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
         return;
       }
-      console.error('[kero-server] 请求处理出错:', err);
+      console.error('[kero-server]', err instanceof Error ? err.message : String(err));
       if (!res.headersSent) {
         sendJson(res, 500, { error: 'Internal Server Error' });
       }
@@ -232,6 +391,10 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (closing) return;
     closing = true;
+    clearInterval(pingTimer);
+    pulse.stop();
+    for (const client of clients) client.end();
+    clients.clear();
     server.close(() => {
       sql.end({ timeout: 3 }).finally(() => process.exit(0));
     });
@@ -242,7 +405,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  const message = err instanceof Error ? err.message : String(err);
-  console.error(`[kero-server] 启动失败: ${message}`);
+  console.error('[kero-server]', err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
