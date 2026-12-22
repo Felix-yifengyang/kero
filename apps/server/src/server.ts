@@ -226,8 +226,7 @@ async function main(): Promise<void> {
     server.listen(port, host, () => resolveListen());
   });
 
-  const authNote = token ? '已开启 Token 鉴权' : '未配置 KERO_TOKEN（仅限本机调试）';
-  console.log(`[kero-server] 已启动：http://${host}:${port}（${authNote}）`);
+  console.log(`[kero-server] http://${host}:${port}`);
 
   let closing = false;
   const shutdown = () => {
