@@ -1,4 +1,13 @@
-import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { ApiError, KeroApi, type KeroEvent, resolveServerUrl } from './api.ts';
 
 type Role = 'user' | 'assistant' | 'pulse';
@@ -12,7 +21,8 @@ interface ChatItem {
 }
 
 const TOKEN_KEY = 'kero_token';
-const HISTORY_LIMIT = 50;
+const PAGE_SIZE = 6;
+const MAX_EMPTY_HOPS = 5;
 
 function readStoredToken(): string {
   try {
@@ -74,6 +84,8 @@ export function App() {
   const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
 
   const [items, setItems] = useState<ChatItem[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [status, setStatus] = useState<ConnStatus>('connecting');
   const [pulseEnabled, setPulseEnabled] = useState(false);
   const [pulseBusy, setPulseBusy] = useState(false);
@@ -82,11 +94,15 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const cursorTsRef = useRef<number | undefined>(undefined);
+  const hasMoreRef = useRef(false);
+  const loadingMoreRef = useRef(false);
   const statusRef = useRef<ConnStatus>(status);
   statusRef.current = status;
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
+  const pendingScrollRestoreRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
 
   const appendItem = useCallback((item: ChatItem) => {
     if (seenIdsRef.current.has(item.id)) return;
@@ -94,28 +110,126 @@ export function App() {
     setItems((prev) => sortItems([...prev, item]));
   }, []);
 
-  const loadInitial = useCallback(async () => {
-    const [users, agents, pulses, enabled] = await Promise.all([
-      api.fetchEvents('user.said', HISTORY_LIMIT),
-      api.fetchEvents('agent.replied', HISTORY_LIMIT),
-      api.fetchEvents('pulse.ran', HISTORY_LIMIT),
-      api.getPulse(),
-    ]);
+  const fetchHistoryPage = useCallback(
+    async (until?: number): Promise<{ items: ChatItem[]; nextCursorTs?: number; hasMore: boolean }> => {
+      let currentUntil = until;
 
-    const nextIds = new Set<string>();
-    const nextItems: ChatItem[] = [];
-    for (const event of [...users, ...agents, ...pulses]) {
-      if (nextIds.has(event.id)) continue;
-      const item = toChatItem(event);
-      if (!item) continue;
-      nextIds.add(event.id);
-      nextItems.push(item);
+      for (let hop = 0; hop < MAX_EMPTY_HOPS; hop++) {
+        const [users, agents, pulses] = await Promise.all([
+          api.fetchEvents('user.said', PAGE_SIZE, currentUntil),
+          api.fetchEvents('agent.replied', PAGE_SIZE, currentUntil),
+          api.fetchEvents('pulse.ran', PAGE_SIZE, currentUntil),
+        ]);
+
+        const rawEvents = [...users, ...agents, ...pulses];
+        const anyFull =
+          users.length >= PAGE_SIZE || agents.length >= PAGE_SIZE || pulses.length >= PAGE_SIZE;
+
+        const uniqueMap = new Map<string, ChatItem>();
+        for (const event of rawEvents) {
+          if (uniqueMap.has(event.id) || seenIdsRef.current.has(event.id)) continue;
+          const item = toChatItem(event);
+          if (item) uniqueMap.set(event.id, item);
+        }
+
+        const descItems = Array.from(uniqueMap.values()).sort(
+          (a, b) => b.ts - a.ts || b.id.localeCompare(a.id),
+        );
+
+        if (descItems.length > 0) {
+          const picked = descItems.slice(0, PAGE_SIZE);
+          const oldestPicked = picked[picked.length - 1]!;
+          return {
+            items: picked.reverse(),
+            nextCursorTs: oldestPicked.ts,
+            hasMore: descItems.length > PAGE_SIZE || anyFull,
+          };
+        }
+
+        if (!anyFull || rawEvents.length === 0) {
+          return { items: [], hasMore: false };
+        }
+
+        const minRawTs = Math.min(...rawEvents.map((e) => e.ts));
+        if (currentUntil !== undefined && minRawTs >= currentUntil) {
+          return { items: [], hasMore: false };
+        }
+        currentUntil = minRawTs;
+      }
+
+      return { items: [], nextCursorTs: currentUntil, hasMore: true };
+    },
+    [api],
+  );
+
+  const loadInitial = useCallback(async () => {
+    seenIdsRef.current = new Set();
+    cursorTsRef.current = undefined;
+    hasMoreRef.current = false;
+    loadingMoreRef.current = false;
+    stickBottomRef.current = true;
+    pendingScrollRestoreRef.current = null;
+    setItems([]);
+    setHasMore(false);
+    setLoadingMore(false);
+
+    const [page, enabled] = await Promise.all([fetchHistoryPage(), api.getPulse()]);
+
+    for (const item of page.items) {
+      seenIdsRef.current.add(item.id);
+    }
+    cursorTsRef.current = page.nextCursorTs;
+    hasMoreRef.current = page.hasMore;
+
+    setItems((prev) => {
+      const merged = new Map<string, ChatItem>();
+      for (const item of [...page.items, ...prev]) {
+        merged.set(item.id, item);
+      }
+      return sortItems(Array.from(merged.values()));
+    });
+    setHasMore(page.hasMore);
+    setPulseEnabled(enabled);
+  }, [api, fetchHistoryPage]);
+
+  const loadOlder = useCallback(async () => {
+    if (loadingMoreRef.current || !hasMoreRef.current || cursorTsRef.current === undefined) {
+      return;
     }
 
-    seenIdsRef.current = nextIds;
-    setItems(sortItems(nextItems));
-    setPulseEnabled(enabled);
-  }, [api]);
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const page = await fetchHistoryPage(cursorTsRef.current);
+      if (page.items.length > 0) {
+        const el = listRef.current;
+        if (el) {
+          pendingScrollRestoreRef.current = {
+            prevHeight: el.scrollHeight,
+            prevTop: el.scrollTop,
+          };
+        }
+        for (const item of page.items) {
+          seenIdsRef.current.add(item.id);
+        }
+        setItems((prev) => sortItems([...page.items, ...prev]));
+      }
+      if (page.nextCursorTs !== undefined) {
+        cursorTsRef.current = page.nextCursorTs;
+      }
+      hasMoreRef.current = page.hasMore;
+      setHasMore(page.hasMore);
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        setStatus('auth');
+        setShowToken(true);
+      }
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [fetchHistoryPage]);
 
   useEffect(() => {
     let active = true;
@@ -186,16 +300,27 @@ export function App() {
     };
   }, [api, appendItem, loadInitial]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = listRef.current;
-    if (!el || !stickBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const restore = pendingScrollRestoreRef.current;
+    if (restore) {
+      el.scrollTop = el.scrollHeight - restore.prevHeight + restore.prevTop;
+      pendingScrollRestoreRef.current = null;
+      return;
+    }
+    if (stickBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [items]);
 
   const handleScroll = () => {
     const el = listRef.current;
     if (!el) return;
     stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (el.scrollTop < 60 && hasMoreRef.current && !loadingMoreRef.current) {
+      void loadOlder();
+    }
   };
 
   const handleTogglePulse = async () => {
@@ -341,6 +466,18 @@ export function App() {
         className="flex-1 overflow-y-auto px-4 py-4"
       >
         <div className="mx-auto flex max-w-2xl flex-col gap-3">
+          {hasMore && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void loadOlder()}
+                className="rounded-md px-2.5 py-1 text-xs text-zinc-500 transition hover:bg-zinc-200/60 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800/60"
+              >
+                {loadingMore ? '加载中...' : '加载更早'}
+              </button>
+            </div>
+          )}
           {items.map((item) => {
             const isUser = item.role === 'user';
             return (

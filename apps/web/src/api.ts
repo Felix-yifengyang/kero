@@ -50,8 +50,16 @@ export class KeroApi {
     return out;
   }
 
-  async fetchEvents(type: string, limit = 50): Promise<readonly KeroEvent[]> {
-    const url = `${this.baseUrl}/events?type=${encodeURIComponent(type)}&order=desc&limit=${limit}`;
+  async fetchEvents(type: string, limit = 6, until?: number): Promise<readonly KeroEvent[]> {
+    const params = new URLSearchParams({
+      type,
+      order: 'desc',
+      limit: String(limit),
+    });
+    if (until !== undefined) {
+      params.set('until', String(until));
+    }
+    const url = `${this.baseUrl}/events?${params.toString()}`;
     const res = await fetch(url, {
       headers: this.headers(),
       signal: AbortSignal.timeout(8_000),
