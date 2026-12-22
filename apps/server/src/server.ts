@@ -169,12 +169,49 @@ function readSpokenText(event: KeroEvent): string | undefined {
   return typeof record['text'] === 'string' ? record['text'] : undefined;
 }
 
+function isAllowedCorsOrigin(origin: string, allowList: readonly string[]): boolean {
+  if (allowList.length > 0) {
+    return allowList.includes('*') || allowList.includes(origin);
+  }
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+    if (host === 'tauri.localhost') {
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function applyCors(
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowList: readonly string[],
+): boolean {
+  const origin = req.headers.origin;
+  if (!origin || !isAllowedCorsOrigin(origin, allowList)) {
+    return false;
+  }
+  res.setHeader('Access-Control-Allow-Origin', allowList.includes('*') ? '*' : origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  return true;
+}
+
 interface ServerDeps {
   readonly bus: EventBus;
   readonly agent: Agent;
   readonly pulse: Pulse;
   readonly clients: Set<ServerResponse>;
   readonly token: string | undefined;
+  readonly corsOrigins: readonly string[];
   readonly getPulseEnabled: () => boolean;
   readonly setPulseEnabled: (enabled: boolean) => void;
 }
@@ -186,6 +223,13 @@ async function handleRequest(
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const method = req.method ?? 'GET';
+
+  applyCors(req, res, deps.corsOrigins);
+  if (method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
 
   if (method === 'GET' && url.pathname === '/health') {
     sendJson(res, 200, { ok: true });
@@ -287,6 +331,10 @@ async function main(): Promise<void> {
   const host = process.env['KERO_HOST']?.trim() || DEFAULT_HOST;
   const port = parsePort(process.env['KERO_PORT']?.trim());
   const token = process.env['KERO_TOKEN']?.trim() || undefined;
+  const corsOrigins = (process.env['KERO_CORS_ORIGIN'] ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 
   const sql = postgres(databaseUrl, {
     connect_timeout: 8,
@@ -359,6 +407,7 @@ async function main(): Promise<void> {
     pulse,
     clients,
     token,
+    corsOrigins,
     getPulseEnabled: () => pulseEnabled,
     setPulseEnabled: (enabled: boolean) => {
       pulseEnabled = enabled;

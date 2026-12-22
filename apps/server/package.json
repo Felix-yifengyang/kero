@@ -11,7 +11,6 @@
   "scripts": {
     "check": "tsc",
     "start": "node --disable-warning=ExperimentalWarning src/index.ts",
-    "serve": "node --disable-warning=ExperimentalWarning src/server.ts",
-    "chat": "node --disable-warning=ExperimentalWarning src/cli.ts"
+    "serve": "node --disable-warning=ExperimentalWarning src/server.ts"
   }
 }
