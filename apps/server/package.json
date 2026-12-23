@@ -10,7 +10,6 @@
   },
   "scripts": {
     "check": "tsc",
-    "start": "node --disable-warning=ExperimentalWarning src/index.ts",
     "serve": "node --disable-warning=ExperimentalWarning src/server.ts"
   }
 }

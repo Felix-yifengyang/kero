@@ -3,68 +3,46 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import {
-  Agent,
-  ContextManager,
-  createQueryTool,
-  EventBus,
-  MemorySystem,
-  Pulse,
-} from '@kero/core';
+import { Agent, ContextManager, createQueryTool, EventBus, MemorySystem, Pulse } from '@kero/core';
 import type { Channel, EventQuery, KeroEvent, NewEvent } from '@kero/shared';
 import { createDeepSeekModel } from './deepseek.ts';
+import { createSearchTool } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
 import { createWriteTool } from './tools/write.ts';
-import { createSearchTool } from './extensions/search.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
-const DEFAULT_HOST = '127.0.0.1';
-const DEFAULT_PORT = 3210;
-const SSE_PING_MS = 25_000;
+const KNOWN_PATHS = new Set(['/events', '/chat', '/stream', '/pulse']);
 
 class HttpError extends Error {
   readonly status: number;
-
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
   }
 }
 
-function loadRootEnv(): void {
-  const envPath = resolve(ROOT_DIR, '.env');
-  if (existsSync(envPath)) {
-    process.loadEnvFile(envPath);
-  }
-}
+const requireEnv = (name: string) => {
+  const v = process.env[name]?.trim();
+  if (!v) throw new Error(`缺少环境变量 ${name}`);
+  return v;
+};
 
-function requireEnv(name: string): string {
-  const value = process.env[name]?.trim();
-  if (!value) {
-    throw new Error(`缺少环境变量 ${name}`);
-  }
-  return value;
-}
+const reqStr = (rec: Record<string, unknown>, key: string) => {
+  const v = rec[key];
+  if (typeof v !== 'string' || !v.trim()) throw new HttpError(400, `${key} 必须是非空字符串`);
+  return v.trim();
+};
 
-function parsePort(raw: string | undefined): number {
-  if (!raw) return DEFAULT_PORT;
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`KERO_PORT 无效：${raw}`);
-  }
-  return port;
-}
+const optStr = (rec: Record<string, unknown>, key: string) =>
+  rec[key] === undefined ? undefined : reqStr(rec, key);
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-  });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
 }
 
@@ -72,404 +50,211 @@ function checkAuth(req: IncomingMessage, token: string | undefined): boolean {
   if (!token) return true;
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return false;
-  const provided = Buffer.from(header.slice('Bearer '.length));
-  const expected = Buffer.from(token);
-  if (provided.length !== expected.length) return false;
-  return timingSafeEqual(provided, expected);
+  const a = Buffer.from(header.slice(7));
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+async function readObject(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
-
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > MAX_BODY_BYTES) {
-      throw new HttpError(413, '请求体超过 64KB 限制');
-    }
+    if ((total += buf.length) > MAX_BODY_BYTES) throw new HttpError(413, '请求体超过 64KB 限制');
     chunks.push(buf);
   }
-
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) {
-    throw new HttpError(400, '请求体不能为空');
-  }
+  if (!raw) throw new HttpError(400, '请求体不能为空');
+  let parsed: unknown;
   try {
-    return JSON.parse(raw) as unknown;
+    parsed = JSON.parse(raw);
   } catch {
     throw new HttpError(400, '请求体不是合法 JSON');
   }
-}
-
-function parseObjectBody(body: unknown): Record<string, unknown> {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new HttpError(400, '请求体必须是 JSON 对象');
   }
-  return body as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
 }
 
-function parseNewEvent(body: unknown): NewEvent {
-  const record = parseObjectBody(body);
-  const { type, source, data, ts, cause } = record;
-
-  if (typeof type !== 'string' || !type.trim()) {
-    throw new HttpError(400, 'type 必须是非空字符串');
-  }
-  if (typeof source !== 'string' || !source.trim()) {
-    throw new HttpError(400, 'source 必须是非空字符串');
-  }
-  if (!('data' in record)) {
-    throw new HttpError(400, '缺少 data 字段');
-  }
+function parseNewEvent(rec: Record<string, unknown>): NewEvent {
+  const type = reqStr(rec, 'type');
+  const source = reqStr(rec, 'source');
+  if (!('data' in rec)) throw new HttpError(400, '缺少 data 字段');
+  const { ts, data } = rec;
   if (ts !== undefined && (typeof ts !== 'number' || !Number.isFinite(ts))) {
     throw new HttpError(400, 'ts 必须是有限数字（毫秒时间戳）');
   }
-  if (cause !== undefined && (typeof cause !== 'string' || !cause.trim())) {
-    throw new HttpError(400, 'cause 必须是非空字符串');
-  }
-
-  return {
-    type: type.trim(),
-    source: source.trim(),
-    data,
-    ...(ts !== undefined ? { ts } : {}),
-    ...(cause !== undefined ? { cause: cause.trim() } : {}),
-  };
-}
-
-function parseOptionalNumber(params: URLSearchParams, name: string): number | undefined {
-  const raw = params.get(name);
-  if (raw === null || raw === '') return undefined;
-  const value = Number(raw);
-  if (!Number.isFinite(value)) {
-    throw new HttpError(400, `查询参数 ${name} 必须是数字`);
-  }
-  return value;
+  const causeVal = optStr(rec, 'cause');
+  return { type, source, data, ...(ts !== undefined ? { ts } : {}), ...(causeVal ? { cause: causeVal } : {}) };
 }
 
 function parseEventQuery(params: URLSearchParams): EventQuery {
-  const type = params.get('type')?.trim() || undefined;
-  const source = params.get('source')?.trim() || undefined;
-  const since = parseOptionalNumber(params, 'since');
-  const until = parseOptionalNumber(params, 'until');
-  const limit = parseOptionalNumber(params, 'limit');
-  const orderRaw = params.get('order')?.trim();
-
-  if (orderRaw && orderRaw !== 'asc' && orderRaw !== 'desc') {
-    throw new HttpError(400, '查询参数 order 只能是 asc 或 desc');
-  }
-
+  const optNum = (name: string) => {
+    const raw = params.get(name);
+    if (raw === null || raw === '') return undefined;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new HttpError(400, `查询参数 ${name} 必须是数字`);
+    return n;
+  };
+  const order = params.get('order')?.trim();
+  if (order && order !== 'asc' && order !== 'desc') throw new HttpError(400, '查询参数 order 只能是 asc 或 desc');
+  const type = params.get('type')?.trim();
+  const source = params.get('source')?.trim();
+  const since = optNum('since');
+  const until = optNum('until');
+  const limit = optNum('limit');
   return {
-    ...(type !== undefined ? { type } : {}),
-    ...(source !== undefined ? { source } : {}),
+    ...(type ? { type } : {}),
+    ...(source ? { source } : {}),
     ...(since !== undefined ? { since } : {}),
     ...(until !== undefined ? { until } : {}),
     ...(limit !== undefined ? { limit } : {}),
-    ...(orderRaw === 'asc' || orderRaw === 'desc' ? { order: orderRaw } : {}),
+    ...(order === 'asc' || order === 'desc' ? { order } : {}),
   };
 }
 
-function readSpokenText(event: KeroEvent): string | undefined {
-  if (typeof event.data !== 'object' || event.data === null) return undefined;
-  const record = event.data as Record<string, unknown>;
-  if (event.type === 'pulse.ran' && record['spoke'] !== true) return undefined;
-  return typeof record['text'] === 'string' ? record['text'] : undefined;
-}
-
-function isAllowedCorsOrigin(origin: string, allowList: readonly string[]): boolean {
-  if (allowList.length > 0) {
-    return allowList.includes('*') || allowList.includes(origin);
-  }
-  try {
-    const parsed = new URL(origin);
-    const host = parsed.hostname;
-    if (host === 'localhost' || host === '127.0.0.1') {
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    }
-    if (host === 'tauri.localhost') {
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function applyCors(
-  req: IncomingMessage,
-  res: ServerResponse,
-  allowList: readonly string[],
-): boolean {
+function applyCors(req: IncomingMessage, res: ServerResponse, allowList: readonly string[]): void {
   const origin = req.headers.origin;
-  if (!origin || !isAllowedCorsOrigin(origin, allowList)) {
-    return false;
+  if (!origin) return;
+  let allowed = allowList.length > 0 && (allowList.includes('*') || allowList.includes(origin));
+  if (allowList.length === 0) {
+    try {
+      const u = new URL(origin);
+      allowed = (u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === 'tauri.localhost');
+    } catch {
+      allowed = false;
+    }
   }
+  if (!allowed) return;
   res.setHeader('Access-Control-Allow-Origin', allowList.includes('*') ? '*' : origin);
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
-  return true;
+}
+
+function readSpokenText(event: KeroEvent): string | undefined {
+  if (typeof event.data !== 'object' || event.data === null) return undefined;
+  const { spoke, text } = event.data as Record<string, unknown>;
+  if (event.type === 'pulse.ran' && spoke !== true) return undefined;
+  return typeof text === 'string' ? text : undefined;
 }
 
 interface ServerDeps {
   readonly bus: EventBus;
   readonly agent: Agent;
-  readonly pulse: Pulse;
   readonly clients: Set<ServerResponse>;
   readonly token: string | undefined;
   readonly corsOrigins: readonly string[];
-  readonly getPulseEnabled: () => boolean;
-  readonly setPulseEnabled: (enabled: boolean) => void;
+  readonly getPulse: () => boolean;
+  readonly setPulse: (enabled: boolean) => void;
 }
 
-async function handleRequest(
-  req: IncomingMessage,
-  res: ServerResponse,
-  deps: ServerDeps,
-): Promise<void> {
+async function handleRequest(req: IncomingMessage, res: ServerResponse, d: ServerDeps): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://localhost');
   const method = req.method ?? 'GET';
-
-  applyCors(req, res, deps.corsOrigins);
-  if (method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-
-  if (method === 'GET' && url.pathname === '/health') {
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  const knownPaths = new Set(['/events', '/chat', '/stream', '/pulse']);
-  if (!knownPaths.has(url.pathname)) {
-    sendJson(res, 404, { error: 'Not Found' });
-    return;
-  }
-
-  if (!checkAuth(req, deps.token)) {
-    sendJson(res, 401, { error: 'Unauthorized' });
-    return;
-  }
+  applyCors(req, res, d.corsOrigins);
+  if (method === 'OPTIONS') return void res.writeHead(204).end();
+  if (method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true });
+  if (!KNOWN_PATHS.has(url.pathname)) return sendJson(res, 404, { error: 'Not Found' });
+  if (!checkAuth(req, d.token)) return sendJson(res, 401, { error: 'Unauthorized' });
 
   if (url.pathname === '/events') {
-    if (method === 'POST') {
-      const event = parseNewEvent(await readJsonBody(req));
-      const saved = await deps.bus.emit(event);
-      sendJson(res, 201, saved);
-      return;
-    }
-    if (method === 'GET') {
-      const events = await deps.bus.query(parseEventQuery(url.searchParams));
-      sendJson(res, 200, { events });
-      return;
-    }
-    sendJson(res, 405, { error: 'Method Not Allowed' });
-    return;
+    if (method === 'POST') return sendJson(res, 201, await d.bus.emit(parseNewEvent(await readObject(req))));
+    if (method === 'GET') return sendJson(res, 200, { events: await d.bus.query(parseEventQuery(url.searchParams)) });
+    return sendJson(res, 405, { error: 'Method Not Allowed' });
   }
-
   if (url.pathname === '/chat') {
-    if (method !== 'POST') {
-      sendJson(res, 405, { error: 'Method Not Allowed' });
-      return;
-    }
-    const record = parseObjectBody(await readJsonBody(req));
-    const text = record['text'];
-    const source = record['source'];
-    const threadId = record['threadId'];
-    if (typeof text !== 'string' || !text.trim()) {
-      throw new HttpError(400, 'text 必须是非空字符串');
-    }
-    if (source !== undefined && (typeof source !== 'string' || !source.trim())) {
-      throw new HttpError(400, 'source 必须是非空字符串');
-    }
-    if (threadId !== undefined && (typeof threadId !== 'string' || !threadId.trim())) {
-      throw new HttpError(400, 'threadId 必须是非空字符串');
-    }
-    const reply = await deps.agent.handleMessage(
-      text.trim(),
-      typeof source === 'string' ? source.trim() : 'user',
-      typeof threadId === 'string' ? threadId.trim() : undefined,
-    );
-    sendJson(res, 200, { reply });
-    return;
+    if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    const rec = await readObject(req);
+    const reply = await d.agent.handleMessage(reqStr(rec, 'text'), optStr(rec, 'source') ?? 'user', optStr(rec, 'threadId'));
+    return sendJson(res, 200, { reply });
   }
-
   if (url.pathname === '/pulse') {
-    if (method === 'GET') {
-      sendJson(res, 200, { enabled: deps.getPulseEnabled() });
-      return;
-    }
+    if (method === 'GET') return sendJson(res, 200, { enabled: d.getPulse() });
     if (method === 'POST') {
-      const record = parseObjectBody(await readJsonBody(req));
-      const enabled = record['enabled'];
-      if (typeof enabled !== 'boolean') {
-        throw new HttpError(400, 'enabled 必须是布尔值');
-      }
-      deps.setPulseEnabled(enabled);
-      sendJson(res, 200, { enabled: deps.getPulseEnabled() });
-      return;
+      const enabled = (await readObject(req))['enabled'];
+      if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+      d.setPulse(enabled);
+      return sendJson(res, 200, { enabled: d.getPulse() });
     }
-    sendJson(res, 405, { error: 'Method Not Allowed' });
-    return;
+    return sendJson(res, 405, { error: 'Method Not Allowed' });
   }
 
-  if (method !== 'GET') {
-    sendJson(res, 405, { error: 'Method Not Allowed' });
-    return;
-  }
-
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    Connection: 'keep-alive',
-  });
+  if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' });
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
   res.write(': ok\n\n');
-  deps.clients.add(res);
-  req.on('close', () => {
-    deps.clients.delete(res);
-  });
+  d.clients.add(res);
+  req.on('close', () => d.clients.delete(res));
 }
 
 async function main(): Promise<void> {
-  loadRootEnv();
-  const databaseUrl = requireEnv('DATABASE_URL');
-  const apiKey = requireEnv('DEEPSEEK_API_KEY');
-  const modelName = process.env['DEEPSEEK_MODEL']?.trim() || undefined;
-  const baseUrl = process.env['DEEPSEEK_BASE_URL']?.trim() || undefined;
-  const dataDir = process.env['KERO_DATA_DIR']?.trim() || resolve(ROOT_DIR, 'data');
-  const host = process.env['KERO_HOST']?.trim() || DEFAULT_HOST;
-  const port = parsePort(process.env['KERO_PORT']?.trim());
-  const token = process.env['KERO_TOKEN']?.trim() || undefined;
-  const jevApiKey = process.env['JEV_API_KEY']?.trim() || undefined;
-  const jevBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim() || undefined;
-  const jevModel = process.env['JEV_MODEL']?.trim() || undefined;
-  const corsOrigins = (process.env['KERO_CORS_ORIGIN'] ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const envPath = resolve(ROOT_DIR, '.env');
+  if (existsSync(envPath)) process.loadEnvFile(envPath);
 
-  const sql = postgres(databaseUrl, {
-    connect_timeout: 8,
-    onnotice: () => {},
-  });
+  const env = (k: string) => process.env[k]?.trim() || undefined;
+  const portRaw = env('KERO_PORT');
+  const port = portRaw ? Number(portRaw) : 3210;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`KERO_PORT 无效：${portRaw}`);
+
+  const host = env('KERO_HOST') ?? '127.0.0.1';
+  const dataDir = env('KERO_DATA_DIR') ?? resolve(ROOT_DIR, 'data');
+  const corsOrigins = (process.env['KERO_CORS_ORIGIN'] ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const sql = postgres(requireEnv('DATABASE_URL'), { connect_timeout: 8, onnotice: () => {} });
 
   await initEventsTable(sql);
   const bus = new EventBus(new PostgresEventStore(sql));
   const model = createDeepSeekModel({
-    apiKey,
-    ...(modelName ? { model: modelName } : {}),
-    ...(baseUrl ? { baseUrl } : {}),
+    apiKey: requireEnv('DEEPSEEK_API_KEY'),
+    ...(env('DEEPSEEK_MODEL') ? { model: env('DEEPSEEK_MODEL')! } : {}),
+    ...(env('DEEPSEEK_BASE_URL') ? { baseUrl: env('DEEPSEEK_BASE_URL')! } : {}),
   });
 
-  const coreTools = [
-    createReadTool(dataDir),
-    createWriteTool(dataDir),
-    createEditTool(dataDir),
-  ];
-  const extensions = [createQueryTool(bus), createSearchTool()];
-  const tools = [...coreTools, ...extensions];
+  const tools = [createReadTool(dataDir), createWriteTool(dataDir), createEditTool(dataDir), createQueryTool(bus), createSearchTool()];
+  const eventChannel: Channel = { name: 'sse', async send() {} };
 
-  // 新消息通过 EventBus 订阅统一推给 SSE，这里保持空出口避免重复发送。
-  const eventChannel: Channel = {
-    name: 'sse',
-    async send(): Promise<void> {},
-  };
+  const [jevKey, jevBase, jevModel] = [env('JEV_API_KEY'), env('TYPESAFE_BASE_URL'), env('JEV_MODEL')];
+  const memory = jevKey && jevBase && jevModel
+    ? new MemorySystem({ bus, judge: createJevJudge({ apiKey: jevKey, baseUrl: jevBase, model: jevModel }), filePath: resolve(dataDir, 'MEMORY.md') })
+    : undefined;
+  if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
 
-  const memory =
-    jevApiKey && jevBaseUrl && jevModel
-      ? new MemorySystem({
-          bus,
-          judge: createJevJudge({
-            apiKey: jevApiKey,
-            baseUrl: jevBaseUrl,
-            model: jevModel,
-          }),
-          filePath: resolve(dataDir, 'MEMORY.md'),
-        })
-      : undefined;
-  if (!memory) {
-    console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
-  }
-
-  const context = new ContextManager({
-    bus,
-    model,
-    profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')],
-    ...(memory ? { memory } : {}),
-  });
-
-  const agent = new Agent({
-    bus,
-    model,
-    channel: eventChannel,
-    tools,
-    context,
-    ...(memory ? { memory } : {}),
-  });
-
-  const pulse = new Pulse({
-    bus,
-    model,
-    channel: eventChannel,
-    tools,
-  });
+  const context = new ContextManager({ bus, model, profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')], ...(memory ? { memory } : {}) });
+  const agent = new Agent({ bus, model, channel: eventChannel, tools, context, ...(memory ? { memory } : {}) });
+  const pulse = new Pulse({ bus, model, channel: eventChannel, tools });
 
   const clients = new Set<ServerResponse>();
-  const broadcast = (event: KeroEvent): void => {
+  const broadcast = (event: KeroEvent) => {
     const text = readSpokenText(event);
     if (text === undefined) return;
     const frame = `data: ${JSON.stringify({ id: event.id, ts: event.ts, type: event.type, text })}\n\n`;
-    for (const client of clients) {
-      client.write(frame);
-    }
+    for (const c of clients) c.write(frame);
   };
   bus.on('agent.replied', broadcast);
   bus.on('pulse.ran', broadcast);
-
-  const pingTimer = setInterval(() => {
-    for (const client of clients) {
-      client.write(': ping\n\n');
-    }
-  }, SSE_PING_MS);
+  const pingTimer = setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000);
 
   let pulseEnabled = false;
   const deps: ServerDeps = {
     bus,
     agent,
-    pulse,
     clients,
-    token,
+    token: env('KERO_TOKEN'),
     corsOrigins,
-    getPulseEnabled: () => pulseEnabled,
-    setPulseEnabled: (enabled: boolean) => {
-      pulseEnabled = enabled;
-      if (enabled) pulse.start();
-      else pulse.stop();
-    },
+    getPulse: () => pulseEnabled,
+    setPulse: (on) => { pulseEnabled = on; if (on) pulse.start(); else pulse.stop(); },
   };
 
   const server = createServer((req, res) => {
     handleRequest(req, res, deps).catch((err: unknown) => {
-      if (err instanceof HttpError) {
-        sendJson(res, err.status, { error: err.message });
-        return;
-      }
+      if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
       console.error('[kero-server]', err instanceof Error ? err.message : String(err));
-      if (!res.headersSent) {
-        sendJson(res, 500, { error: 'Internal Server Error' });
-      }
+      if (!res.headersSent) sendJson(res, 500, { error: 'Internal Server Error' });
     });
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(port, host, () => resolveListen());
-  });
-
+  await new Promise<void>((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   console.log(`[kero-server] http://${host}:${port}`);
 
   let closing = false;
@@ -478,13 +263,10 @@ async function main(): Promise<void> {
     closing = true;
     clearInterval(pingTimer);
     pulse.stop();
-    for (const client of clients) client.end();
+    for (const c of clients) c.end();
     clients.clear();
-    server.close(() => {
-      sql.end({ timeout: 3 }).finally(() => process.exit(0));
-    });
+    server.close(() => void sql.end({ timeout: 3 }).finally(() => process.exit(0)));
   };
-
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

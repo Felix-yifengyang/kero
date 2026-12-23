@@ -2,15 +2,12 @@
 
 export type Decision = 'allow' | 'ask' | 'deny';
 
-export type TaskStatus = 'pending' | 'running' | 'waiting_confirm' | 'done' | 'failed';
-
 export type { EventQuery, KeroEvent, NewEvent } from './events.ts';
 export type {
   Channel,
   ChatMessage,
   ChatOptions,
   ChatResult,
-  EmitEvent,
   EventStore,
   JudgeAnswer,
   JudgeChoiceAnswer,
@@ -22,6 +19,5 @@ export type {
   JudgeScoreAnswer,
   JudgeScoreQuestion,
   ModelProvider,
-  Source,
 } from './contracts.ts';
 export type { Tool, ToolCall, ToolDefinition, ToolKind } from './tools.ts';

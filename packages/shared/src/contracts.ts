@@ -88,16 +88,6 @@ export interface EventStore {
   query(filter?: EventQuery): Promise<readonly KeroEvent[]>;
 }
 
-export type EmitEvent = <TType extends string, TData>(
-  event: NewEvent<TType, TData>,
-) => Promise<void>;
-
-export interface Source {
-  readonly name: string;
-  start(emit: EmitEvent): void | Promise<void>;
-  stop?(): void | Promise<void>;
-}
-
 export interface Channel {
   readonly name: string;
   send(content: string): Promise<void>;

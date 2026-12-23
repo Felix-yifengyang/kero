@@ -9,129 +9,72 @@ export interface MemoryEntry {
   readonly text: string;
 }
 
-const SECTION_ORDER: readonly MemoryKind[] = [
-  'preference',
-  'fact',
-  'goal',
-  'tentative',
-  'conflict',
+const SECTIONS: readonly [MemoryKind, string][] = [
+  ['preference', '偏好'],
+  ['fact', '事实'],
+  ['goal', '目标'],
+  ['tentative', '待确认'],
+  ['conflict', '冲突'],
 ];
+const TITLE_TO_KIND = new Map(SECTIONS.map(([k, title]) => [title, k]));
 
-const KIND_TO_TITLE: Record<MemoryKind, string> = {
-  preference: '偏好',
-  fact: '事实',
-  goal: '目标',
-  tentative: '待确认',
-  conflict: '冲突',
-};
-
-const TITLE_TO_KIND = new Map<string, MemoryKind>([
-  ['偏好', 'preference'],
-  ['事实', 'fact'],
-  ['目标', 'goal'],
-  ['待确认', 'tentative'],
-  ['冲突', 'conflict'],
-]);
-
-function nextIdFromEntries(entries: readonly MemoryEntry[]): string {
+export function createMemoryId(entries: readonly MemoryEntry[]): string {
   let max = 0;
-  for (const entry of entries) {
-    const match = /^m(\d+)$/.exec(entry.id);
-    if (!match) continue;
-    const num = Number(match[1]);
-    if (num > max) max = num;
+  for (const e of entries) {
+    const m = /^m(\d+)$/.exec(e.id);
+    if (m && Number(m[1]) > max) max = Number(m[1]);
   }
   return `m${max + 1}`;
 }
 
-export function createMemoryId(entries: readonly MemoryEntry[]): string {
-  return nextIdFromEntries(entries);
-}
-
 export function parseMemoryMarkdown(content: string): MemoryEntry[] {
   const entries: MemoryEntry[] = [];
-  const usedIds = new Set<string>();
-  let currentKind: MemoryKind = 'fact';
+  const used = new Set<string>();
   const unkeyed: Array<{ kind: MemoryKind; text: string }> = [];
+  let kind: MemoryKind = 'fact';
 
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim();
     if (!line) continue;
-
-    const heading = /^##\s+(.+)$/.exec(line);
-    if (heading) {
-      const mapped = TITLE_TO_KIND.get(heading[1]!.trim());
-      if (mapped) currentKind = mapped;
+    const h = /^##\s+(.+)$/.exec(line);
+    if (h) {
+      kind = TITLE_TO_KIND.get(h[1]!.trim()) ?? kind;
       continue;
     }
-
-    const withId = /^-\s+\[(m\d+)\]\s+(.+)$/.exec(line);
-    if (withId) {
-      const id = withId[1]!;
-      const text = withId[2]!.trim();
-      if (!text || usedIds.has(id)) continue;
-      usedIds.add(id);
-      entries.push({ id, kind: currentKind, text });
+    const idLine = /^-\s+\[(m\d+)\]\s+(.+)$/.exec(line);
+    if (idLine && !used.has(idLine[1]!)) {
+      used.add(idLine[1]!);
+      entries.push({ id: idLine[1]!, kind, text: idLine[2]!.trim() });
       continue;
     }
-
     const plain = /^-\s+(.+)$/.exec(line);
-    if (plain) {
-      const text = plain[1]!.trim();
-      if (text) unkeyed.push({ kind: currentKind, text });
-    }
+    if (plain?.[1]?.trim()) unkeyed.push({ kind, text: plain[1].trim() });
   }
 
-  for (const item of unkeyed) {
-    const id = nextIdFromEntries(entries);
-    entries.push({ id, kind: item.kind, text: item.text });
-  }
-
+  for (const item of unkeyed) entries.push({ id: createMemoryId(entries), ...item });
   return entries;
 }
 
 export function formatMemoryMarkdown(entries: readonly MemoryEntry[]): string {
-  const groups = new Map<MemoryKind, MemoryEntry[]>();
-  for (const kind of SECTION_ORDER) {
-    groups.set(kind, []);
-  }
-  for (const entry of entries) {
-    groups.get(entry.kind)?.push(entry);
-  }
-
   const lines: string[] = ['# 记忆'];
-  for (const kind of SECTION_ORDER) {
-    const items = groups.get(kind);
-    if (!items || items.length === 0) continue;
-    lines.push('', `## ${KIND_TO_TITLE[kind]}`);
-    for (const item of items) {
-      lines.push(`- [${item.id}] ${item.text}`);
-    }
+  for (const [kind, title] of SECTIONS) {
+    const items = entries.filter((e) => e.kind === kind);
+    if (!items.length) continue;
+    lines.push('', `## ${title}`, ...items.map((e) => `- [${e.id}] ${e.text}`));
   }
   return `${lines.join('\n')}\n`;
 }
 
 export async function loadMemoryEntries(filePath: string): Promise<MemoryEntry[]> {
   try {
-    const content = await readFile(filePath, 'utf8');
-    return parseMemoryMarkdown(content);
+    return parseMemoryMarkdown(await readFile(filePath, 'utf8'));
   } catch (err: unknown) {
-    if (
-      typeof err === 'object' &&
-      err !== null &&
-      'code' in err &&
-      (err as { code?: unknown }).code === 'ENOENT'
-    ) {
-      return [];
-    }
+    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return [];
     throw err;
   }
 }
 
-export async function saveMemoryEntries(
-  filePath: string,
-  entries: readonly MemoryEntry[],
-): Promise<void> {
+export async function saveMemoryEntries(filePath: string, entries: readonly MemoryEntry[]): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, formatMemoryMarkdown(entries), 'utf8');
 }
