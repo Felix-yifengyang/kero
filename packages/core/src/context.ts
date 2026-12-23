@@ -49,11 +49,13 @@ function eventThread(event: KeroEvent): string {
 
 function toTurn(event: KeroEvent): TurnEntry | undefined {
   if (typeof event.data !== 'object' || event.data === null) return undefined;
-  const { text, spoke } = event.data as Record<string, unknown>;
+  const { text } = event.data as Record<string, unknown>;
   if (typeof text !== 'string' || !text) return undefined;
   if (event.type === 'user.said') return { id: event.id, ts: event.ts, role: 'user', content: text };
-  if (event.type === 'agent.replied') return { id: event.id, ts: event.ts, role: 'assistant', content: text };
-  if (event.type === 'pulse.ran' && spoke === true) return { id: event.id, ts: event.ts, role: 'assistant', content: `[Pulse] ${text}` };
+  if (event.type === 'agent.replied') {
+    const content = event.source === 'kero-pulse' ? `[Pulse] ${text}` : text;
+    return { id: event.id, ts: event.ts, role: 'assistant', content };
+  }
   return undefined;
 }
 
@@ -184,12 +186,11 @@ export class ContextManager {
 
   private async loadTurns(threadId: string, excludeId: string | undefined, afterTs: number | null): Promise<TurnEntry[]> {
     const q = { ...(afterTs !== null ? { since: afterTs + 1 } : {}), order: 'desc' as const, limit: this.fetchLimit };
-    const [u, a, p] = await Promise.all([
+    const [u, a] = await Promise.all([
       this.bus.query({ ...q, type: 'user.said' }),
       this.bus.query({ ...q, type: 'agent.replied' }),
-      this.bus.query({ ...q, type: 'pulse.ran' }),
     ]);
-    return [...u, ...a, ...p]
+    return [...u, ...a]
       .filter((e) => e.id !== excludeId && eventThread(e) === threadId)
       .sort((x, y) => x.ts - y.ts || x.id.localeCompare(y.id))
       .flatMap((e) => {

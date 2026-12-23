@@ -2,8 +2,8 @@ import type { ChatMessage, ChatOptions, ChatResult, ModelProvider, ToolCall } fr
 
 export interface DeepSeekOptions {
   readonly apiKey: string;
-  readonly model?: string;
-  readonly baseUrl?: string;
+  readonly model: string;
+  readonly baseUrl: string;
   readonly timeoutMs?: number;
 }
 
@@ -60,8 +60,8 @@ function readChatResult(body: unknown): ChatResult {
 
 /** 用原生 fetch 实现 DeepSeek 模型插件，不引入厂商 SDK。 */
 export function createDeepSeekModel(options: DeepSeekOptions): ModelProvider {
-  const model = options.model ?? 'deepseek-chat';
-  const baseUrl = (options.baseUrl ?? 'https://api.deepseek.com').replace(/\/$/, '');
+  const model = options.model;
+  const baseUrl = options.baseUrl.replace(/\/$/, '');
   const timeoutMs = options.timeoutMs ?? 60_000;
 
   return {

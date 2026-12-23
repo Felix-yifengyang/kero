@@ -1,22 +1,12 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, KeroApi, type KeroEvent, resolveServerUrl } from './api.ts';
+import { ApiError, type ChatMessageItem, KeroApi, resolveServerUrl } from './api.ts';
 
-type Role = 'user' | 'assistant' | 'pulse';
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
-interface ChatItem { readonly id: string; readonly ts: number; readonly role: Role; readonly text: string }
 
 const TOKEN_KEY = 'kero_token';
 const PAGE_SIZE = 6;
-const sortItems = (xs: ChatItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
+const sortItems = (xs: ChatMessageItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
 const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-
-function toChatItem(e: KeroEvent): ChatItem | undefined {
-  if (typeof e.data !== 'object' || e.data === null) return undefined;
-  const { text, spoke } = e.data as Record<string, unknown>;
-  if (typeof text !== 'string' || (e.type === 'pulse.ran' && spoke !== true)) return undefined;
-  const role: Role | undefined = e.type === 'user.said' ? 'user' : e.type === 'agent.replied' ? 'assistant' : e.type === 'pulse.ran' ? 'pulse' : undefined;
-  return role ? { id: e.id, ts: e.ts, role, text } : undefined;
-}
 
 export function App() {
   const serverUrl = useMemo(resolveServerUrl, []);
@@ -25,7 +15,7 @@ export function App() {
   const [showToken, setShowToken] = useState(false);
   const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
 
-  const [items, setItems] = useState<ChatItem[]>([]);
+  const [items, setItems] = useState<ChatMessageItem[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [status, setStatus] = useState<ConnStatus>('connecting');
@@ -50,47 +40,19 @@ export function App() {
     setError(err instanceof Error ? err.message : String(err));
   }, []);
 
-  const mergeItems = useCallback((incoming: readonly ChatItem[]) => {
+  const mergeItems = useCallback((incoming: readonly ChatMessageItem[]) => {
     for (const item of incoming) seenIds.current.add(item.id);
     setItems((prev) => sortItems(Array.from(new Map([...incoming, ...prev].map((i) => [i.id, i])).values())));
   }, []);
-
-  const fetchPage = useCallback(async (until?: number) => {
-    let cur = until;
-    for (let hop = 0; hop < 5; hop++) {
-      const [u, a, p] = await Promise.all([
-        api.fetchEvents('user.said', PAGE_SIZE, cur),
-        api.fetchEvents('agent.replied', PAGE_SIZE, cur),
-        api.fetchEvents('pulse.ran', PAGE_SIZE, cur),
-      ]);
-      const raw = [...u, ...a, ...p];
-      const anyFull = u.length >= PAGE_SIZE || a.length >= PAGE_SIZE || p.length >= PAGE_SIZE;
-      const desc = Array.from(new Map(raw.flatMap((e) => {
-        if (seenIds.current.has(e.id)) return [];
-        const item = toChatItem(e);
-        return item ? [[item.id, item] as const] : [];
-      })).values()).sort((x, y) => y.ts - x.ts || y.id.localeCompare(x.id));
-
-      if (desc.length) {
-        const picked = desc.slice(0, PAGE_SIZE);
-        return { items: picked.reverse(), nextCursor: picked[picked.length - 1]!.ts, hasMore: desc.length > PAGE_SIZE || anyFull };
-      }
-      if (!anyFull || !raw.length) return { items: [], hasMore: false };
-      const minTs = Math.min(...raw.map((e) => e.ts));
-      if (cur !== undefined && minTs >= cur) return { items: [], hasMore: false };
-      cur = minTs;
-    }
-    return { items: [], nextCursor: cur, hasMore: true };
-  }, [api]);
 
   const loadOlder = useCallback(async () => {
     if (loadingRef.current || !hasMoreRef.current || cursorTs.current === undefined) return;
     loadingRef.current = true;
     setLoadingMore(true);
     try {
-      const page = await fetchPage(cursorTs.current);
-      if (page.items.length && listRef.current) restoreScroll.current = { h: listRef.current.scrollHeight, top: listRef.current.scrollTop };
-      if (page.items.length) mergeItems(page.items);
+      const page = await api.fetchMessages(PAGE_SIZE, cursorTs.current);
+      if (page.messages.length && listRef.current) restoreScroll.current = { h: listRef.current.scrollHeight, top: listRef.current.scrollTop };
+      if (page.messages.length) mergeItems(page.messages);
       if (page.nextCursor !== undefined) cursorTs.current = page.nextCursor;
       hasMoreRef.current = page.hasMore;
       setHasMore(page.hasMore);
@@ -100,7 +62,7 @@ export function App() {
       loadingRef.current = false;
       setLoadingMore(false);
     }
-  }, [fail, fetchPage, mergeItems]);
+  }, [api, fail, mergeItems]);
 
   useEffect(() => {
     let active = true;
@@ -118,13 +80,13 @@ export function App() {
     setStatus('connecting');
     setError(null);
 
-    Promise.all([fetchPage(), api.getPulse()]).then(([page, enabled]) => {
+    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse()]).then(([page, enabled]) => {
       if (!active) return;
       cursorTs.current = page.nextCursor;
       hasMoreRef.current = page.hasMore;
       setHasMore(page.hasMore);
       setPulseEnabled(enabled);
-      mergeItems(page.items);
+      mergeItems(page.messages);
     }).catch((err) => { if (active) fail(err); });
 
     (async () => {
@@ -133,7 +95,7 @@ export function App() {
           await api.consumeStream(
             ctrl.signal,
             () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
-            (m) => { if (active && !seenIds.current.has(m.id)) mergeItems([{ id: m.id, ts: m.ts, role: m.type === 'pulse.ran' ? 'pulse' : 'assistant', text: m.text }]); },
+            (m) => { if (active && !seenIds.current.has(m.id)) mergeItems([m]); },
           );
         } catch (err) {
           if (!active || ctrl.signal.aborted) return;
@@ -147,7 +109,7 @@ export function App() {
     })();
 
     return () => { active = false; if (timer !== undefined) window.clearTimeout(timer); ctrl.abort(); };
-  }, [api, fail, fetchPage, mergeItems]);
+  }, [api, fail, mergeItems]);
 
   useLayoutEffect(() => {
     const el = listRef.current;

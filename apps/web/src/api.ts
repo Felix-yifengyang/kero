@@ -1,16 +1,16 @@
-export interface KeroEvent {
+export type MessageRole = 'user' | 'assistant' | 'pulse';
+
+export interface ChatMessageItem {
   readonly id: string;
   readonly ts: number;
-  readonly type: string;
-  readonly source: string;
-  readonly data: unknown;
+  readonly role: MessageRole;
+  readonly text: string;
 }
 
-export interface StreamMessage {
-  readonly id: string;
-  readonly ts: number;
-  readonly type: string;
-  readonly text: string;
+export interface MessagesPage {
+  readonly messages: readonly ChatMessageItem[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: number;
 }
 
 export class ApiError extends Error {
@@ -23,6 +23,8 @@ export class ApiError extends Error {
 
 export const resolveServerUrl = () =>
   (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+
+const isRole = (v: unknown): v is MessageRole => v === 'user' || v === 'assistant' || v === 'pulse';
 
 export class KeroApi {
   private readonly baseUrl: string;
@@ -52,10 +54,14 @@ export class KeroApi {
     return body as T;
   }
 
-  async fetchEvents(type: string, limit = 6, until?: number): Promise<readonly KeroEvent[]> {
-    const q = new URLSearchParams({ type, order: 'desc', limit: String(limit), ...(until !== undefined ? { until: String(until) } : {}) });
-    const body = await this.request<{ events?: unknown }>(`/events?${q}`);
-    return Array.isArray(body.events) ? (body.events as KeroEvent[]) : [];
+  async fetchMessages(limit = 6, until?: number): Promise<MessagesPage> {
+    const q = new URLSearchParams({ limit: String(limit), ...(until !== undefined ? { until: String(until) } : {}) });
+    const body = await this.request<Partial<MessagesPage>>(`/messages?${q}`);
+    return {
+      messages: Array.isArray(body.messages) ? body.messages : [],
+      hasMore: body.hasMore === true,
+      ...(typeof body.nextCursor === 'number' ? { nextCursor: body.nextCursor } : {}),
+    };
   }
 
   async sendChat(text: string): Promise<string> {
@@ -73,7 +79,7 @@ export class KeroApi {
   setPulse = async (enabled: boolean) =>
     (await this.request<{ enabled?: unknown }>('/pulse', { method: 'POST', body: JSON.stringify({ enabled }), timeoutMs: 5_000 })).enabled === true;
 
-  async consumeStream(signal: AbortSignal, onOpen: () => void, onMessage: (msg: StreamMessage) => void): Promise<void> {
+  async consumeStream(signal: AbortSignal, onOpen: () => void, onMessage: (msg: ChatMessageItem) => void): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });
     if (!res.ok || !res.body) throw new ApiError(res.status, `SSE HTTP ${res.status}`);
     onOpen();
@@ -91,9 +97,9 @@ export class KeroApi {
         const data = frame.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
         if (!data) continue;
         try {
-          const p = JSON.parse(data) as Partial<StreamMessage>;
-          if (typeof p.id === 'string' && typeof p.ts === 'number' && typeof p.type === 'string' && typeof p.text === 'string') {
-            onMessage({ id: p.id, ts: p.ts, type: p.type, text: p.text });
+          const p = JSON.parse(data) as Partial<ChatMessageItem>;
+          if (typeof p.id === 'string' && typeof p.ts === 'number' && isRole(p.role) && typeof p.text === 'string') {
+            onMessage({ id: p.id, ts: p.ts, role: p.role, text: p.text });
           }
         } catch {
           // 忽略异常单帧

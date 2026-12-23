@@ -104,15 +104,21 @@ export class Pulse {
 
       const reply = (await this.runner.run(messages)).trim();
       const skip = !reply || /^SKIP\b/i.test(reply);
-      await this.bus.emit({
+      const pulseEvent = await this.bus.emit({
         type: PULSE_RAN,
         source: 'kero-pulse',
         ts: now,
-        data: skip
-          ? { spoke: false, cursorTs, checked: fresh.length }
-          : { spoke: true, cursorTs, checked: fresh.length, text: reply },
+        data: { spoke: !skip, cursorTs, checked: fresh.length },
       });
       if (skip) return false;
+
+      await this.bus.emit({
+        type: 'agent.replied',
+        source: 'kero-pulse',
+        ts: now,
+        cause: pulseEvent.id,
+        data: { text: reply },
+      });
       await this.channel.send(reply);
       return true;
     } finally {

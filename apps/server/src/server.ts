@@ -15,7 +15,7 @@ import { createWriteTool } from './tools/write.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
-const KNOWN_PATHS = new Set(['/events', '/chat', '/stream', '/pulse']);
+const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse']);
 
 class HttpError extends Error {
   readonly status: number;
@@ -134,11 +134,59 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowList: readonl
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
-function readSpokenText(event: KeroEvent): string | undefined {
+type MessageRole = 'user' | 'assistant' | 'pulse';
+
+interface PublicMessage {
+  readonly id: string;
+  readonly ts: number;
+  readonly role: MessageRole;
+  readonly text: string;
+}
+
+function toPublicMessage(event: KeroEvent): PublicMessage | undefined {
   if (typeof event.data !== 'object' || event.data === null) return undefined;
-  const { spoke, text } = event.data as Record<string, unknown>;
-  if (event.type === 'pulse.ran' && spoke !== true) return undefined;
-  return typeof text === 'string' ? text : undefined;
+  const { text } = event.data as Record<string, unknown>;
+  if (typeof text !== 'string') return undefined;
+  if (event.type === 'user.said') return { id: event.id, ts: event.ts, role: 'user', text };
+  if (event.type === 'agent.replied') {
+    return { id: event.id, ts: event.ts, role: event.source === 'kero-pulse' ? 'pulse' : 'assistant', text };
+  }
+  return undefined;
+}
+
+function eventThreadId(event: KeroEvent): string {
+  const raw = typeof event.data === 'object' && event.data !== null ? (event.data as Record<string, unknown>)['threadId'] : undefined;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'main';
+}
+
+async function queryMessages(bus: EventBus, params: URLSearchParams): Promise<{ messages: PublicMessage[]; hasMore: boolean; nextCursor?: number }> {
+  const limitRaw = params.get('limit');
+  const limit = limitRaw ? Math.min(100, Math.max(1, Math.floor(Number(limitRaw)))) : 6;
+  if (!Number.isFinite(limit)) throw new HttpError(400, '查询参数 limit 必须是数字');
+  const untilRaw = params.get('until');
+  const until = untilRaw ? Number(untilRaw) : undefined;
+  if (until !== undefined && !Number.isFinite(until)) throw new HttpError(400, '查询参数 until 必须是数字');
+  const threadId = params.get('threadId')?.trim() || 'main';
+
+  const q = { ...(until !== undefined ? { until } : {}), order: 'desc' as const, limit };
+  const [users, agents] = await Promise.all([
+    bus.query({ ...q, type: 'user.said' }),
+    bus.query({ ...q, type: 'agent.replied' }),
+  ]);
+
+  const desc = [...users, ...agents]
+    .filter((e) => eventThreadId(e) === threadId)
+    .flatMap((e) => {
+      const m = toPublicMessage(e);
+      return m ? [m] : [];
+    })
+    .sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id));
+
+  const picked = desc.slice(0, limit);
+  const anyFull = users.length >= limit || agents.length >= limit;
+  const hasMore = desc.length > limit || anyFull;
+  const oldest = picked[picked.length - 1];
+  return { messages: picked.reverse(), hasMore, ...(oldest ? { nextCursor: oldest.ts } : {}) };
 }
 
 interface ServerDeps {
@@ -164,6 +212,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
     if (method === 'POST') return sendJson(res, 201, await d.bus.emit(parseNewEvent(await readObject(req))));
     if (method === 'GET') return sendJson(res, 200, { events: await d.bus.query(parseEventQuery(url.searchParams)) });
     return sendJson(res, 405, { error: 'Method Not Allowed' });
+  }
+  if (url.pathname === '/messages') {
+    if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    return sendJson(res, 200, await queryMessages(d.bus, url.searchParams));
   }
   if (url.pathname === '/chat') {
     if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
@@ -207,8 +259,8 @@ async function main(): Promise<void> {
   const bus = new EventBus(new PostgresEventStore(sql));
   const model = createDeepSeekModel({
     apiKey: requireEnv('DEEPSEEK_API_KEY'),
-    ...(env('DEEPSEEK_MODEL') ? { model: env('DEEPSEEK_MODEL')! } : {}),
-    ...(env('DEEPSEEK_BASE_URL') ? { baseUrl: env('DEEPSEEK_BASE_URL')! } : {}),
+    model: requireEnv('DEEPSEEK_MODEL'),
+    baseUrl: requireEnv('DEEPSEEK_BASE_URL'),
   });
 
   const tools = [createReadTool(dataDir), createWriteTool(dataDir), createEditTool(dataDir), createQueryTool(bus), createSearchTool()];
@@ -226,13 +278,12 @@ async function main(): Promise<void> {
 
   const clients = new Set<ServerResponse>();
   const broadcast = (event: KeroEvent) => {
-    const text = readSpokenText(event);
-    if (text === undefined) return;
-    const frame = `data: ${JSON.stringify({ id: event.id, ts: event.ts, type: event.type, text })}\n\n`;
+    const msg = toPublicMessage(event);
+    if (!msg) return;
+    const frame = `data: ${JSON.stringify(msg)}\n\n`;
     for (const c of clients) c.write(frame);
   };
   bus.on('agent.replied', broadcast);
-  bus.on('pulse.ran', broadcast);
   const pingTimer = setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000);
 
   let pulseEnabled = false;
