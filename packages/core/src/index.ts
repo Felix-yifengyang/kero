@@ -27,4 +27,4 @@ export {
   type PerceivedKind,
 } from './memory/index.ts';
 export { Pulse, type PulseOptions } from './pulse.ts';
-export { createQueryTool } from './tools/query.ts';
+export { createQueryTool } from './extensions/query.ts';

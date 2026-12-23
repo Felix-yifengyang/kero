@@ -14,10 +14,11 @@ function readOptionalLine(args: Record<string, unknown>, key: string): number | 
   return value;
 }
 
-/** 原子工具 `read`：读取 data 目录内的文本文件或列出子目录内容。 */
+/** 核心原子工具 `read`：读取 data 目录内的文本文件或列出子目录内容。 */
 export function createReadTool(dataDir: string): Tool {
   return {
     name: 'read',
+    kind: 'core',
     description:
       '读取 Kero 数据目录（data/）内的文本文件，或列出目录内容。路径相对于 data/，不支持访问目录外的文件。',
     parameters: {

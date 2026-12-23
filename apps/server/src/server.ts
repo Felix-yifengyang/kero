@@ -10,8 +10,8 @@ import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
-import { createSearchTool } from './tools/search.ts';
 import { createWriteTool } from './tools/write.ts';
+import { createSearchTool } from './extensions/search.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
@@ -353,13 +353,13 @@ async function main(): Promise<void> {
     ...(baseUrl ? { baseUrl } : {}),
   });
 
-  const tools = [
-    createQueryTool(bus),
+  const coreTools = [
     createReadTool(dataDir),
     createWriteTool(dataDir),
     createEditTool(dataDir),
-    createSearchTool(),
   ];
+  const extensions = [createQueryTool(bus), createSearchTool()];
+  const tools = [...coreTools, ...extensions];
 
   // 新消息通过 EventBus 订阅统一推给 SSE，这里保持空出口避免重复发送。
   const eventChannel: Channel = {

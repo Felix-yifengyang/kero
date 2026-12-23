@@ -2,10 +2,11 @@ import { readFile, writeFile } from 'node:fs/promises';
 import type { Tool } from '@kero/shared';
 import { readRequiredString, resolveSafePath } from './path-guard.ts';
 
-/** 原子工具 `edit`：精准替换 data 目录内文本文件中的唯一一段内容。 */
+/** 核心原子工具 `edit`：精准替换 data 目录内文本文件中的唯一一段内容。 */
 export function createEditTool(dataDir: string): Tool {
   return {
     name: 'edit',
+    kind: 'core',
     description:
       '精准修改 Kero 数据目录（data/）内的文本文件。oldText 必须在文件中恰好出现一次，避免误改多处。',
     parameters: {

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import type {
   Channel,
   ChatMessage,
+  Decision,
   KeroEvent,
   ModelProvider,
   Tool,
@@ -10,6 +11,8 @@ import type {
 } from '@kero/shared';
 import type { EventBus } from './event-bus.ts';
 import type { MemorySystem } from './memory/index.ts';
+
+export type BeforeToolCallHook = (call: ToolCall, tool: Tool) => Promise<Decision> | Decision;
 
 export interface AgentOptions {
   readonly bus: EventBus;
@@ -21,8 +24,10 @@ export interface AgentOptions {
   readonly memory?: MemorySystem;
   /** 最多带入最近多少条历史对话（不含当前这句），默认 20 */
   readonly historyLimit?: number;
-  /** 可供模型调用的原子工具列表 */
+  /** 可供模型调用的工具列表（core / extension 共用同一执行契约） */
   readonly tools?: readonly Tool[];
+  /** 工具执行前拦截钩子（返回 allow / ask / deny，缺省直接放行） */
+  readonly beforeToolCall?: BeforeToolCallHook;
   /** 单次回复最多允许几轮工具调用，防止死循环，默认 5 */
   readonly maxToolSteps?: number;
 }
@@ -52,6 +57,7 @@ export class Agent {
   private readonly historyLimit: number;
   private readonly tools: Map<string, Tool>;
   private readonly toolDefinitions: ToolDefinition[];
+  private readonly beforeToolCall: BeforeToolCallHook | undefined;
   private readonly maxToolSteps: number;
 
   constructor(options: AgentOptions) {
@@ -62,6 +68,7 @@ export class Agent {
     this.profileFiles = options.profileFiles ?? [];
     this.memory = options.memory;
     this.historyLimit = Math.max(0, Math.floor(options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
+    this.beforeToolCall = options.beforeToolCall;
     this.maxToolSteps = Math.max(0, Math.floor(options.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS));
     this.tools = new Map();
     this.toolDefinitions = [];
@@ -164,12 +171,26 @@ export class Agent {
       return `错误：${error}`;
     }
 
+    if (this.beforeToolCall) {
+      const decision = await this.beforeToolCall(call, tool);
+      if (decision !== 'allow') {
+        const error = decision === 'ask' ? `工具 ${call.name} 需要用户确认` : `工具 ${call.name} 被拒绝执行`;
+        await this.bus.emit({
+          type: TOOL_CALLED,
+          source: 'kero-agent',
+          data: { name: call.name, kind: tool.kind, args: call.args, ok: false, decision, error },
+          cause: causeId,
+        });
+        return `错误：${error}`;
+      }
+    }
+
     try {
       const output = await tool.execute(call.args);
       await this.bus.emit({
         type: TOOL_CALLED,
         source: 'kero-agent',
-        data: { name: call.name, args: call.args, ok: true },
+        data: { name: call.name, kind: tool.kind, args: call.args, ok: true },
         cause: causeId,
       });
       return output;
@@ -178,7 +199,7 @@ export class Agent {
       await this.bus.emit({
         type: TOOL_CALLED,
         source: 'kero-agent',
-        data: { name: call.name, args: call.args, ok: false, error },
+        data: { name: call.name, kind: tool.kind, args: call.args, ok: false, error },
         cause: causeId,
       });
       return `错误：${error}`;

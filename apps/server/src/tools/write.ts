@@ -5,10 +5,11 @@ import { readRequiredString, resolveSafePath } from './path-guard.ts';
 
 const MAX_WRITE_BYTES = 1024 * 1024;
 
-/** 原子工具 `write`：在 data 目录内创建或覆盖文本文件。 */
+/** 核心原子工具 `write`：在 data 目录内创建或覆盖文本文件。 */
 export function createWriteTool(dataDir: string): Tool {
   return {
     name: 'write',
+    kind: 'core',
     description:
       '在 Kero 数据目录（data/）内新建或覆盖文本文件（自动创建父目录）。路径相对于 data/。',
     parameters: {

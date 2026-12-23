@@ -1,5 +1,5 @@
 import type { Tool } from '@kero/shared';
-import { readRequiredString } from './path-guard.ts';
+import { readRequiredString } from '../tools/path-guard.ts';
 
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
@@ -52,10 +52,11 @@ async function fetchUrlText(rawUrl: string): Promise<string> {
   return text || '（页面没有可提取的文本内容）';
 }
 
-/** 原子工具 `search`：读取指定 http(s) 网址正文（关键词搜索待接入搜索服务）。 */
+/** 扩展工具 `search`：读取指定 http(s) 网址正文（关键词搜索待接入搜索服务）。 */
 export function createSearchTool(): Tool {
   return {
     name: 'search',
+    kind: 'extension',
     description:
       '抓取指定 http(s) 网址的正文内容。当前暂未接入关键词搜索服务，传入非网址关键词会提示不支持。',
     parameters: {

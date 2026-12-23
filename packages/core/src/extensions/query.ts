@@ -48,10 +48,11 @@ function readOrder(args: Record<string, unknown>): 'asc' | 'desc' {
   return value;
 }
 
-/** 原子工具 `query`：查询 Kero 内部事件记录（只读，不越权写库）。 */
+/** 扩展工具 `query`：查询 Kero 内部事件记录（只读，不越权写库）。 */
 export function createQueryTool(bus: EventBus): Tool {
   return {
     name: 'query',
+    kind: 'extension',
     description:
       '查询 Kero 内部事件记录（如 window.focused、user.idle、user.active、user.said、agent.replied、tool.called）。默认按时间倒序返回最近 20 条，最多 100 条。',
     parameters: {

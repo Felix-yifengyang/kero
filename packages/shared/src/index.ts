@@ -24,4 +24,4 @@ export type {
   ModelProvider,
   Source,
 } from './contracts.ts';
-export type { Tool, ToolCall, ToolDefinition } from './tools.ts';
+export type { Tool, ToolCall, ToolDefinition, ToolKind } from './tools.ts';
