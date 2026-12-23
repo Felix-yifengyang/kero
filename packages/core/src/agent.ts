@@ -2,9 +2,9 @@ import type { Channel, ModelProvider, Tool } from '@kero/shared';
 import { ContextManager, DEFAULT_THREAD_ID } from './context.ts';
 import type { EventBus } from './event-bus.ts';
 import type { MemorySystem } from './memory/index.ts';
-import { ToolRunner, type BeforeToolCallHook } from './utils/tool-loop.ts';
+import { ToolRunner, type BeforeToolCallHook, type RunHooks } from './utils/tool-loop.ts';
 
-export type { BeforeToolCallHook };
+export type { BeforeToolCallHook, RunHooks };
 
 export interface AgentOptions {
   readonly bus: EventBus;
@@ -52,13 +52,18 @@ export class Agent {
     });
   }
 
-  async handleMessage(text: string, source = 'user', threadId = DEFAULT_THREAD_ID): Promise<string> {
+  async handleMessage(
+    text: string,
+    source = 'user',
+    threadId = DEFAULT_THREAD_ID,
+    hooks?: RunHooks,
+  ): Promise<string> {
     const tid = threadId.trim() || DEFAULT_THREAD_ID;
     const threadField = tid === DEFAULT_THREAD_ID ? {} : { threadId: tid };
     const userEvent = await this.bus.emit({ type: 'user.said', source, data: { text, ...threadField } });
 
     const messages = await this.context.buildMessages(text, userEvent.id, tid);
-    const reply = await this.runner.run(messages, userEvent.id);
+    const reply = await this.runner.run(messages, userEvent.id, hooks);
 
     await this.bus.emit({ type: 'agent.replied', source: 'kero-agent', data: { text: reply, ...threadField }, cause: userEvent.id });
     await this.channel.send(reply);

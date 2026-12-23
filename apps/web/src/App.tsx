@@ -16,6 +16,7 @@ export function App() {
   const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
 
   const [items, setItems] = useState<ChatMessageItem[]>([]);
+  const [streaming, setStreaming] = useState<{ id: string; text: string; tool?: string } | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -95,11 +96,14 @@ export function App() {
     (async () => {
       while (active) {
         try {
-          await api.consumeStream(
-            ctrl.signal,
-            () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
-            (m) => { if (active && !seenIds.current.has(m.id)) mergeItems([m]); },
-            (ev) => {
+          await api.consumeStream(ctrl.signal, {
+            onOpen: () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
+            onMessage: (m) => {
+              if (!active) return;
+              if (m.role !== 'user') setStreaming(null);
+              if (!seenIds.current.has(m.id)) mergeItems([m]);
+            },
+            onApproval: (ev) => {
               if (!active) return;
               if (ev.state === 'requested') {
                 setApprovals((prev) => (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item]));
@@ -107,7 +111,20 @@ export function App() {
                 setApprovals((prev) => prev.filter((x) => x.id !== ev.id));
               }
             },
-          );
+            onDelta: (ev) => {
+              if (!active) return;
+              setStreaming((prev) => (prev && prev.id === ev.streamId ? { ...prev, text: prev.text + ev.delta } : { id: ev.streamId, text: ev.delta }));
+            },
+            onToolStatus: (ev) => {
+              if (!active) return;
+              setStreaming((prev) => {
+                const base = prev && prev.id === ev.streamId ? prev : { id: ev.streamId, text: '' };
+                if (ev.status === 'start') return { ...base, tool: ev.name };
+                const { tool: _, ...rest } = base;
+                return rest;
+              });
+            },
+          });
         } catch (err) {
           if (!active || ctrl.signal.aborted) return;
           if (err instanceof ApiError && err.status === 401) { fail(err); return; }
@@ -127,7 +144,7 @@ export function App() {
     if (!el) return;
     if (restoreScroll.current) { el.scrollTop = el.scrollHeight - restoreScroll.current.h + restoreScroll.current.top; restoreScroll.current = null; return; }
     if (stickBottom.current) el.scrollTop = el.scrollHeight;
-  }, [items]);
+  }, [items, streaming]);
 
   const handleApproval = async (id: string, allow: boolean) => {
     setApprovalBusy(id);
@@ -169,7 +186,10 @@ export function App() {
     try {
       const reply = await api.sendChat(text);
       if (statusRef.current !== 'online') mergeItems([{ id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ts: Date.now(), role: 'assistant', text: reply }]);
-    } catch (err) { fail(err); } finally { setSending(false); }
+    } catch (err) {
+      setStreaming(null);
+      fail(err);
+    } finally { setSending(false); }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -222,6 +242,16 @@ export function App() {
               </div>
             </div>
           ))}
+          {streaming && (streaming.text || streaming.tool) && (
+            <div className="flex flex-col items-start gap-1">
+              {streaming.tool && <div className="px-1 text-[11px] text-zinc-400">调用 {streaming.tool}...</div>}
+              {streaming.text && (
+                <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl border border-zinc-200 bg-white px-3.5 py-2 text-sm leading-relaxed text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
+                  {streaming.text}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </main>
 

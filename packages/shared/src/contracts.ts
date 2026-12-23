@@ -30,6 +30,11 @@ export interface ChatResult {
 export interface ModelProvider {
   readonly name: string;
   chat(messages: readonly ChatMessage[], options?: ChatOptions): Promise<ChatResult>;
+  stream?(
+    messages: readonly ChatMessage[],
+    options: ChatOptions | undefined,
+    onDelta: (delta: string) => void,
+  ): Promise<ChatResult>;
 }
 
 export interface JudgeNoulQuestion {

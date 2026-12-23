@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
@@ -273,6 +273,7 @@ interface ServerDeps {
   readonly approvals: ApprovalQueue;
   readonly tasks: TaskScheduler;
   readonly clients: Set<ServerResponse>;
+  readonly emitSse: (event: string, data: unknown) => void;
   readonly token: string | undefined;
   readonly corsOrigins: readonly string[];
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
@@ -352,7 +353,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
   if (url.pathname === '/chat') {
     if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
     const rec = await readObject(req);
-    const reply = await d.agent.handleMessage(reqStr(rec, 'text'), optStr(rec, 'source') ?? 'user', optStr(rec, 'threadId'));
+    const streamId = randomUUID();
+    const reply = await d.agent.handleMessage(reqStr(rec, 'text'), optStr(rec, 'source') ?? 'user', optStr(rec, 'threadId'), {
+      onDelta: (delta) => d.emitSse('delta', { streamId, delta }),
+      onToolStatus: (info) => d.emitSse('tool', { streamId, ...info }),
+    });
     return sendJson(res, 200, { reply });
   }
   if (url.pathname === '/pulse') {
@@ -423,13 +428,16 @@ async function main(): Promise<void> {
   if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
 
   const clients = new Set<ServerResponse>();
+  const emitSse = (event: string, data: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const c of clients) c.write(frame);
+  };
   const protectedFiles = new Set(
     ['SOUL.md', 'RULES.md', 'MEMORY.md'].map((f) => resolve(dataDir, f).toLowerCase()),
   );
   const approvals = new ApprovalQueue({
     onEvent: (event) => {
-      const frame = `event: approval\ndata: ${JSON.stringify(event)}\n\n`;
-      for (const c of clients) c.write(frame);
+      emitSse('approval', event);
       if (event.state === 'requested') {
         void bus.emit({ type: 'approval.requested', source: 'kero-server', data: event.item });
       } else {
@@ -474,6 +482,7 @@ async function main(): Promise<void> {
     approvals,
     tasks,
     clients,
+    emitSse,
     token: env('KERO_TOKEN'),
     corsOrigins,
     checkHealth: createHealthChecker(sql, model, judge),

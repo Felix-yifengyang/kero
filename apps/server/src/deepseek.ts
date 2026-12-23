@@ -64,29 +64,107 @@ export function createDeepSeekModel(options: DeepSeekOptions): ModelProvider {
   const baseUrl = options.baseUrl.replace(/\/$/, '');
   const timeoutMs = options.timeoutMs ?? 60_000;
 
+  const request = (messages: readonly ChatMessage[], chatOptions: ChatOptions, stream: boolean) => {
+    const tools = chatOptions.tools?.length
+      ? chatOptions.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }))
+      : undefined;
+    return fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.apiKey}` },
+      body: JSON.stringify({
+        model,
+        messages: messages.map(toWireMessage),
+        temperature: chatOptions.temperature,
+        max_tokens: chatOptions.maxTokens,
+        response_format: chatOptions.json ? { type: 'json_object' } : undefined,
+        tools,
+        ...(stream ? { stream: true } : {}),
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
   return {
     name: `deepseek/${model}`,
     async chat(messages: readonly ChatMessage[], chatOptions: ChatOptions = {}): Promise<ChatResult> {
-      const tools = chatOptions.tools?.length
-        ? chatOptions.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }))
-        : undefined;
-
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.apiKey}` },
-        body: JSON.stringify({
-          model,
-          messages: messages.map(toWireMessage),
-          temperature: chatOptions.temperature,
-          max_tokens: chatOptions.maxTokens,
-          response_format: chatOptions.json ? { type: 'json_object' } : undefined,
-          tools,
-        }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-
+      const res = await request(messages, chatOptions, false);
       if (!res.ok) throw new Error(`DeepSeek 请求失败 (${res.status}): ${await res.text()}`);
       return readChatResult(await res.json());
+    },
+
+    async stream(
+      messages: readonly ChatMessage[],
+      chatOptions: ChatOptions = {},
+      onDelta: (delta: string) => void,
+    ): Promise<ChatResult> {
+      const res = await request(messages, chatOptions, true);
+      if (!res.ok || !res.body) throw new Error(`DeepSeek 流式请求失败 (${res.status}): ${await res.text().catch(() => '')}`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let content = '';
+      const callMap = new Map<number, { id: string; name: string; argsText: string }>();
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          const chunk = JSON.parse(payload) as {
+            choices?: Array<{
+              delta?: {
+                content?: unknown;
+                tool_calls?: Array<{
+                  index?: unknown;
+                  id?: unknown;
+                  function?: { name?: unknown; arguments?: unknown };
+                }>;
+              };
+            }>;
+          };
+          const delta = chunk.choices?.[0]?.delta;
+          if (!delta) continue;
+
+          if (typeof delta.content === 'string' && delta.content) {
+            content += delta.content;
+            onDelta(delta.content);
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number' ? tc.index : 0;
+              const prev = callMap.get(idx) ?? { id: '', name: '', argsText: '' };
+              callMap.set(idx, {
+                id: typeof tc.id === 'string' && tc.id ? tc.id : prev.id,
+                name: typeof tc.function?.name === 'string' && tc.function.name ? tc.function.name : prev.name,
+                argsText: prev.argsText + (typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''),
+              });
+            }
+          }
+        }
+      }
+
+      if (callMap.size === 0) return { content };
+      const toolCalls: ToolCall[] = Array.from(callMap.entries())
+        .sort(([a], [b]) => a - b)
+        .map(([, entry]) => {
+          if (!entry.id || !entry.name) throw new Error('DeepSeek 流式 tool_call 结构无效');
+          const text = entry.argsText.trim();
+          const args: unknown = text ? JSON.parse(text) : {};
+          if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+            throw new Error(`DeepSeek 流式工具参数不是 JSON 对象（${entry.name}）`);
+          }
+          return { id: entry.id, name: entry.name, args: args as Record<string, unknown> };
+        });
+      return { content, toolCalls };
     },
   };
 }

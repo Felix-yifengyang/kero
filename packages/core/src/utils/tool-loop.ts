@@ -3,6 +3,17 @@ import type { EventBus } from '../event-bus.ts';
 
 export type BeforeToolCallHook = (call: ToolCall, tool: Tool) => Promise<Decision> | Decision;
 
+export interface ToolStatusInfo {
+  readonly name: string;
+  readonly kind: Tool['kind'];
+  readonly status: 'start' | 'done' | 'error';
+}
+
+export interface RunHooks {
+  readonly onDelta?: (delta: string) => void;
+  readonly onToolStatus?: (info: ToolStatusInfo) => void;
+}
+
 export interface ToolRunnerOptions {
   readonly bus: EventBus;
   readonly model: ModelProvider;
@@ -46,22 +57,27 @@ export class ToolRunner {
     }
   }
 
-  async run(messages: ChatMessage[], cause?: string): Promise<string> {
+  async run(messages: ChatMessage[], cause?: string, hooks?: RunHooks): Promise<string> {
     const chatOptions = this.definitions.length > 0 ? { tools: this.definitions } : undefined;
+    const callModel = (opts?: { tools: ToolDefinition[] }) =>
+      hooks?.onDelta && this.model.stream
+        ? this.model.stream(messages, opts, hooks.onDelta)
+        : this.model.chat(messages, opts);
+
     for (let step = 0; step < this.maxSteps; step++) {
-      const result = await this.model.chat(messages, chatOptions);
+      const result = await callModel(chatOptions);
       if (!result.toolCalls?.length) return result.content;
 
       messages.push({ role: 'assistant', content: result.content, toolCalls: result.toolCalls });
       for (const call of result.toolCalls) {
-        const out = await this.exec(call, cause);
+        const out = await this.exec(call, cause, hooks?.onToolStatus);
         messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: truncateOutput(out, this.maxOutputChars) });
       }
     }
-    return (await this.model.chat(messages)).content;
+    return (await callModel()).content;
   }
 
-  private async exec(call: ToolCall, cause?: string): Promise<string> {
+  private async exec(call: ToolCall, cause?: string, onToolStatus?: (info: ToolStatusInfo) => void): Promise<string> {
     const tool = this.tools.get(call.name);
     const base = { source: this.source, type: TOOL_CALLED, ...(cause ? { cause } : {}) };
     if (!tool) {
@@ -79,13 +95,16 @@ export class ToolRunner {
       }
     }
 
+    onToolStatus?.({ name: call.name, kind: tool.kind, status: 'start' });
     try {
       const output = await tool.execute(call.args);
       await this.bus.emit({ ...base, data: { name: call.name, kind: tool.kind, args: call.args, ok: true } });
+      onToolStatus?.({ name: call.name, kind: tool.kind, status: 'done' });
       return output;
     } catch (err: unknown) {
       const error = err instanceof Error ? err.message : String(err);
       await this.bus.emit({ ...base, data: { name: call.name, kind: tool.kind, args: call.args, ok: false, error } });
+      onToolStatus?.({ name: call.name, kind: tool.kind, status: 'error' });
       return `错误：${error}`;
     }
   }

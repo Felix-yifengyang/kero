@@ -25,6 +25,26 @@ export type ApprovalEvent =
   | { readonly state: 'requested'; readonly item: PendingApproval }
   | { readonly state: 'resolved'; readonly id: string; readonly decision: 'allow' | 'deny' };
 
+export interface StreamDelta {
+  readonly streamId: string;
+  readonly delta: string;
+}
+
+export interface StreamToolStatus {
+  readonly streamId: string;
+  readonly name: string;
+  readonly kind: 'core' | 'extension';
+  readonly status: 'start' | 'done' | 'error';
+}
+
+export interface StreamHandlers {
+  readonly onOpen: () => void;
+  readonly onMessage: (msg: ChatMessageItem) => void;
+  readonly onApproval?: (event: ApprovalEvent) => void;
+  readonly onDelta?: (event: StreamDelta) => void;
+  readonly onToolStatus?: (event: StreamToolStatus) => void;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -104,15 +124,10 @@ export class KeroApi {
     });
   };
 
-  async consumeStream(
-    signal: AbortSignal,
-    onOpen: () => void,
-    onMessage: (msg: ChatMessageItem) => void,
-    onApproval?: (event: ApprovalEvent) => void,
-  ): Promise<void> {
+  async consumeStream(signal: AbortSignal, handlers: StreamHandlers): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });
     if (!res.ok || !res.body) throw new ApiError(res.status, `SSE HTTP ${res.status}`);
-    onOpen();
+    handlers.onOpen();
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -131,14 +146,24 @@ export class KeroApi {
         try {
           if (eventName === 'approval') {
             const p = JSON.parse(data) as ApprovalEvent;
-            if ((p.state === 'requested' && p.item?.id) || (p.state === 'resolved' && p.id)) {
-              onApproval?.(p);
+            if ((p.state === 'requested' && p.item?.id) || (p.state === 'resolved' && p.id)) handlers.onApproval?.(p);
+            continue;
+          }
+          if (eventName === 'delta') {
+            const p = JSON.parse(data) as Partial<StreamDelta>;
+            if (typeof p.streamId === 'string' && typeof p.delta === 'string') handlers.onDelta?.({ streamId: p.streamId, delta: p.delta });
+            continue;
+          }
+          if (eventName === 'tool') {
+            const p = JSON.parse(data) as Partial<StreamToolStatus>;
+            if (typeof p.streamId === 'string' && typeof p.name === 'string' && (p.kind === 'core' || p.kind === 'extension') && (p.status === 'start' || p.status === 'done' || p.status === 'error')) {
+              handlers.onToolStatus?.({ streamId: p.streamId, name: p.name, kind: p.kind, status: p.status });
             }
             continue;
           }
           const p = JSON.parse(data) as Partial<ChatMessageItem>;
           if (typeof p.id === 'string' && typeof p.ts === 'number' && isRole(p.role) && typeof p.text === 'string') {
-            onMessage({ id: p.id, ts: p.ts, role: p.role, text: p.text });
+            handlers.onMessage({ id: p.id, ts: p.ts, role: p.role, text: p.text });
           }
         } catch {
           // 忽略异常单帧
