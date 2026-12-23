@@ -1,5 +1,5 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ChatMessageItem, KeroApi, resolveServerUrl } from './api.ts';
+import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval, resolveServerUrl } from './api.ts';
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 
@@ -16,6 +16,8 @@ export function App() {
   const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
 
   const [items, setItems] = useState<ChatMessageItem[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [status, setStatus] = useState<ConnStatus>('connecting');
@@ -80,12 +82,13 @@ export function App() {
     setStatus('connecting');
     setError(null);
 
-    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse()]).then(([page, enabled]) => {
+    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse(), api.fetchApprovals()]).then(([page, enabled, pending]) => {
       if (!active) return;
       cursorTs.current = page.nextCursor;
       hasMoreRef.current = page.hasMore;
       setHasMore(page.hasMore);
       setPulseEnabled(enabled);
+      setApprovals([...pending]);
       mergeItems(page.messages);
     }).catch((err) => { if (active) fail(err); });
 
@@ -96,6 +99,14 @@ export function App() {
             ctrl.signal,
             () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
             (m) => { if (active && !seenIds.current.has(m.id)) mergeItems([m]); },
+            (ev) => {
+              if (!active) return;
+              if (ev.state === 'requested') {
+                setApprovals((prev) => (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item]));
+              } else {
+                setApprovals((prev) => prev.filter((x) => x.id !== ev.id));
+              }
+            },
           );
         } catch (err) {
           if (!active || ctrl.signal.aborted) return;
@@ -117,6 +128,19 @@ export function App() {
     if (restoreScroll.current) { el.scrollTop = el.scrollHeight - restoreScroll.current.h + restoreScroll.current.top; restoreScroll.current = null; return; }
     if (stickBottom.current) el.scrollTop = el.scrollHeight;
   }, [items]);
+
+  const handleApproval = async (id: string, allow: boolean) => {
+    setApprovalBusy(id);
+    setError(null);
+    try {
+      await api.resolveApproval(id, allow);
+      setApprovals((prev) => prev.filter((x) => x.id !== id));
+    } catch (err) {
+      fail(err);
+    } finally {
+      setApprovalBusy(null);
+    }
+  };
 
   const handleTogglePulse = async () => {
     if (pulseBusy) return;
@@ -200,6 +224,25 @@ export function App() {
           ))}
         </div>
       </main>
+
+      {approvals.length > 0 && (
+        <div className="shrink-0 border-t border-amber-500/30 bg-amber-500/10 px-4 py-2">
+          <div className="mx-auto flex max-w-2xl flex-col gap-2">
+            {approvals.map((a) => (
+              <div key={a.id} className="flex items-center justify-between gap-3 text-xs">
+                <div className="min-w-0 flex-1 truncate">
+                  <span className="font-medium text-amber-800 dark:text-amber-200">{a.tool}</span>
+                  <span className="ml-1.5 text-zinc-600 dark:text-zinc-400">{JSON.stringify(a.args)}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button type="button" disabled={approvalBusy === a.id} onClick={() => void handleApproval(a.id, true)} className="rounded-md bg-emerald-600 px-2.5 py-1 text-white hover:bg-emerald-500 disabled:opacity-50">允许</button>
+                  <button type="button" disabled={approvalBusy === a.id} onClick={() => void handleApproval(a.id, false)} className="rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">拒绝</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <footer className="shrink-0 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <div className="mx-auto flex max-w-2xl items-end gap-2">

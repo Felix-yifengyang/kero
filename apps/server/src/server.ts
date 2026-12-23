@@ -3,8 +3,9 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, ContextManager, createQueryTool, EventBus, MemorySystem, Pulse } from '@kero/core';
-import type { Channel, EventQuery, KeroEvent, NewEvent } from '@kero/shared';
+import { Agent, ContextManager, createQueryTool, createScheduleTool, EventBus, MemorySystem, Pulse, TaskScheduler } from '@kero/core';
+import type { Channel, EventQuery, JudgeProvider, KeroEvent, ModelProvider, NewEvent } from '@kero/shared';
+import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
 import { createSearchTool } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
@@ -15,7 +16,9 @@ import { createWriteTool } from './tools/write.ts';
 
 const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
-const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse']);
+const HEALTH_CACHE_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 5_000;
+const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse', '/approvals', '/tasks']);
 
 class HttpError extends Error {
   readonly status: number;
@@ -189,12 +192,90 @@ async function queryMessages(bus: EventBus, params: URLSearchParams): Promise<{ 
   return { messages: picked.reverse(), hasMore, ...(oldest ? { nextCursor: oldest.ts } : {}) };
 }
 
+interface ProbeResult {
+  readonly ok: boolean;
+  readonly ms?: number;
+  readonly name?: string;
+  readonly enabled?: boolean;
+  readonly error?: string;
+}
+
+interface HealthReport {
+  readonly ok: boolean;
+  readonly db: ProbeResult;
+  readonly llm: ProbeResult;
+  readonly judge: ProbeResult;
+}
+
+async function runProbe(fn: () => Promise<unknown>, name?: string): Promise<ProbeResult> {
+  const start = Date.now();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      fn(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), HEALTH_TIMEOUT_MS);
+      }),
+    ]);
+    return { ok: true, ...(name ? { name } : {}), ms: Date.now() - start };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      ...(name ? { name } : {}),
+      ms: Date.now() - start,
+      error: (err instanceof Error ? err.message : String(err)).slice(0, 160),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function createHealthChecker(
+  sql: ReturnType<typeof postgres>,
+  model: ModelProvider,
+  judge: JudgeProvider | undefined,
+): (fresh: boolean) => Promise<HealthReport> {
+  let cached: { at: number; report: HealthReport } | null = null;
+  let inflight: Promise<HealthReport> | null = null;
+
+  return async (fresh: boolean): Promise<HealthReport> => {
+    if (!fresh && cached && Date.now() - cached.at < HEALTH_CACHE_MS) {
+      return cached.report;
+    }
+    if (inflight) return inflight;
+
+    inflight = (async () => {
+      const [db, llm, judgeRes] = await Promise.all([
+        runProbe(() => sql`SELECT 1`),
+        runProbe(() => model.chat([{ role: 'user', content: 'ping' }], { maxTokens: 1 }), model.name),
+        judge
+          ? runProbe(
+              () => judge.judge({ ok: true }, { alive: { type: 'noul', instructions: 'Is ok true?' } }),
+              judge.name,
+            )
+          : Promise.resolve<ProbeResult>({ ok: false, enabled: false }),
+      ]);
+      const ok = db.ok && llm.ok && (judge ? judgeRes.ok : true);
+      const report: HealthReport = { ok, db, llm, judge: judgeRes };
+      cached = { at: Date.now(), report };
+      return report;
+    })().finally(() => {
+      inflight = null;
+    });
+
+    return inflight;
+  };
+}
+
 interface ServerDeps {
   readonly bus: EventBus;
   readonly agent: Agent;
+  readonly approvals: ApprovalQueue;
+  readonly tasks: TaskScheduler;
   readonly clients: Set<ServerResponse>;
   readonly token: string | undefined;
   readonly corsOrigins: readonly string[];
+  readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
   readonly getPulse: () => boolean;
   readonly setPulse: (enabled: boolean) => void;
 }
@@ -204,9 +285,60 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
   const method = req.method ?? 'GET';
   applyCors(req, res, d.corsOrigins);
   if (method === 'OPTIONS') return void res.writeHead(204).end();
-  if (method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true });
-  if (!KNOWN_PATHS.has(url.pathname)) return sendJson(res, 404, { error: 'Not Found' });
+  if (method === 'GET' && url.pathname === '/health') {
+    const report = await d.checkHealth(url.searchParams.get('fresh') === '1');
+    return sendJson(res, report.ok ? 200 : 503, report);
+  }
+  const approvalMatch = /^\/approvals\/([^/]+)$/.exec(url.pathname);
+  const taskCancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(url.pathname);
+  if (!KNOWN_PATHS.has(url.pathname) && !approvalMatch && !taskCancelMatch) return sendJson(res, 404, { error: 'Not Found' });
   if (!checkAuth(req, d.token)) return sendJson(res, 401, { error: 'Unauthorized' });
+
+  if (url.pathname === '/tasks') {
+    if (method === 'GET') return sendJson(res, 200, { tasks: d.tasks.list() });
+    if (method === 'POST') {
+      const rec = await readObject(req);
+      const runAt = rec['runAt'];
+      if (typeof runAt !== 'number' || !Number.isFinite(runAt)) throw new HttpError(400, 'runAt 必须是毫秒时间戳');
+      const intervalMs = rec['intervalMs'];
+      if (intervalMs !== undefined && (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs))) {
+        throw new HttpError(400, 'intervalMs 必须是数字');
+      }
+      const scope = rec['scope'] === 'isolated' ? 'isolated' : 'main';
+      try {
+        const task = await d.tasks.create({
+          title: reqStr(rec, 'title'),
+          prompt: reqStr(rec, 'prompt'),
+          runAt,
+          ...(intervalMs !== undefined ? { intervalMs } : {}),
+          scope,
+        });
+        return sendJson(res, 201, task);
+      } catch (err: unknown) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
+    }
+    return sendJson(res, 405, { error: 'Method Not Allowed' });
+  }
+  if (taskCancelMatch) {
+    if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    const ok = await d.tasks.cancel(decodeURIComponent(taskCancelMatch[1]!));
+    return ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'Task Not Found' });
+  }
+
+  if (url.pathname === '/approvals') {
+    if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    return sendJson(res, 200, { pending: d.approvals.listPending() });
+  }
+  if (approvalMatch) {
+    if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    const allow = (await readObject(req))['allow'];
+    if (typeof allow !== 'boolean') throw new HttpError(400, 'allow 必须是布尔值');
+    if (!d.approvals.resolve(decodeURIComponent(approvalMatch[1]!), allow)) {
+      return sendJson(res, 404, { error: 'Approval Not Found' });
+    }
+    return sendJson(res, 200, { ok: true });
+  }
 
   if (url.pathname === '/events') {
     if (method === 'POST') return sendJson(res, 201, await d.bus.emit(parseNewEvent(await readObject(req))));
@@ -263,20 +395,69 @@ async function main(): Promise<void> {
     baseUrl: requireEnv('DEEPSEEK_BASE_URL'),
   });
 
-  const tools = [createReadTool(dataDir), createWriteTool(dataDir), createEditTool(dataDir), createQueryTool(bus), createSearchTool()];
+  let agentRef: Agent | undefined;
+  const tasks = new TaskScheduler({
+    bus,
+    onDue: async (task) => {
+      if (!agentRef) return;
+      await agentRef.handleMessage(
+        task.prompt,
+        'kero-task',
+        task.scope === 'isolated' ? `task-${task.id}` : undefined,
+      );
+    },
+  });
+  const tools = [
+    createReadTool(dataDir),
+    createWriteTool(dataDir),
+    createEditTool(dataDir),
+    createQueryTool(bus),
+    createSearchTool(),
+    createScheduleTool(tasks),
+  ];
   const eventChannel: Channel = { name: 'sse', async send() {} };
 
   const [jevKey, jevBase, jevModel] = [env('JEV_API_KEY'), env('TYPESAFE_BASE_URL'), env('JEV_MODEL')];
-  const memory = jevKey && jevBase && jevModel
-    ? new MemorySystem({ bus, judge: createJevJudge({ apiKey: jevKey, baseUrl: jevBase, model: jevModel }), filePath: resolve(dataDir, 'MEMORY.md') })
-    : undefined;
+  const judge = jevKey && jevBase && jevModel ? createJevJudge({ apiKey: jevKey, baseUrl: jevBase, model: jevModel }) : undefined;
+  const memory = judge ? new MemorySystem({ bus, judge, filePath: resolve(dataDir, 'MEMORY.md') }) : undefined;
   if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
 
+  const clients = new Set<ServerResponse>();
+  const protectedFiles = new Set(
+    ['SOUL.md', 'RULES.md', 'MEMORY.md'].map((f) => resolve(dataDir, f).toLowerCase()),
+  );
+  const approvals = new ApprovalQueue({
+    onEvent: (event) => {
+      const frame = `event: approval\ndata: ${JSON.stringify(event)}\n\n`;
+      for (const c of clients) c.write(frame);
+      if (event.state === 'requested') {
+        void bus.emit({ type: 'approval.requested', source: 'kero-server', data: event.item });
+      } else {
+        void bus.emit({
+          type: 'approval.resolved',
+          source: 'kero-server',
+          data: { id: event.id, decision: event.decision },
+        });
+      }
+    },
+  });
+
+  const beforeToolCall = (call: { name: string; args: Record<string, unknown>; id: string }, tool: { name: string; kind: 'core' | 'extension'; description: string; parameters: Record<string, unknown>; execute: (args: Record<string, unknown>) => Promise<string> }) => {
+    if (call.name === 'write' || call.name === 'edit') {
+      const rawPath = call.args['path'];
+      if (typeof rawPath === 'string' && protectedFiles.has(resolve(dataDir, rawPath).toLowerCase())) {
+        return approvals.request(call, tool);
+      }
+    }
+    return 'allow' as const;
+  };
+
   const context = new ContextManager({ bus, model, profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')], ...(memory ? { memory } : {}) });
-  const agent = new Agent({ bus, model, channel: eventChannel, tools, context, ...(memory ? { memory } : {}) });
+  const agent = new Agent({ bus, model, channel: eventChannel, tools, context, beforeToolCall, ...(memory ? { memory } : {}) });
+  agentRef = agent;
+  await tasks.start();
   const pulse = new Pulse({ bus, model, channel: eventChannel, tools });
 
-  const clients = new Set<ServerResponse>();
   const broadcast = (event: KeroEvent) => {
     const msg = toPublicMessage(event);
     if (!msg) return;
@@ -290,9 +471,12 @@ async function main(): Promise<void> {
   const deps: ServerDeps = {
     bus,
     agent,
+    approvals,
+    tasks,
     clients,
     token: env('KERO_TOKEN'),
     corsOrigins,
+    checkHealth: createHealthChecker(sql, model, judge),
     getPulse: () => pulseEnabled,
     setPulse: (on) => { pulseEnabled = on; if (on) pulse.start(); else pulse.stop(); },
   };
@@ -313,6 +497,8 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     clearInterval(pingTimer);
+    approvals.clear();
+    tasks.stop();
     pulse.stop();
     for (const c of clients) c.end();
     clients.clear();

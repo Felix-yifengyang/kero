@@ -13,6 +13,18 @@ export interface MessagesPage {
   readonly nextCursor?: number;
 }
 
+export interface PendingApproval {
+  readonly id: string;
+  readonly tool: string;
+  readonly kind: 'core' | 'extension';
+  readonly args: Record<string, unknown>;
+  readonly ts: number;
+}
+
+export type ApprovalEvent =
+  | { readonly state: 'requested'; readonly item: PendingApproval }
+  | { readonly state: 'resolved'; readonly id: string; readonly decision: 'allow' | 'deny' };
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -79,7 +91,25 @@ export class KeroApi {
   setPulse = async (enabled: boolean) =>
     (await this.request<{ enabled?: unknown }>('/pulse', { method: 'POST', body: JSON.stringify({ enabled }), timeoutMs: 5_000 })).enabled === true;
 
-  async consumeStream(signal: AbortSignal, onOpen: () => void, onMessage: (msg: ChatMessageItem) => void): Promise<void> {
+  fetchApprovals = async (): Promise<readonly PendingApproval[]> => {
+    const body = await this.request<{ pending?: unknown }>('/approvals', { timeoutMs: 5_000 });
+    return Array.isArray(body.pending) ? (body.pending as PendingApproval[]) : [];
+  };
+
+  resolveApproval = async (id: string, allow: boolean): Promise<void> => {
+    await this.request(`/approvals/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ allow }),
+      timeoutMs: 5_000,
+    });
+  };
+
+  async consumeStream(
+    signal: AbortSignal,
+    onOpen: () => void,
+    onMessage: (msg: ChatMessageItem) => void,
+    onApproval?: (event: ApprovalEvent) => void,
+  ): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });
     if (!res.ok || !res.body) throw new ApiError(res.status, `SSE HTTP ${res.status}`);
     onOpen();
@@ -94,9 +124,18 @@ export class KeroApi {
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? '';
       for (const frame of frames) {
-        const data = frame.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+        const lines = frame.split(/\r?\n/);
+        const eventName = lines.find((l) => l.startsWith('event:'))?.slice(6).trim();
+        const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
         if (!data) continue;
         try {
+          if (eventName === 'approval') {
+            const p = JSON.parse(data) as ApprovalEvent;
+            if ((p.state === 'requested' && p.item?.id) || (p.state === 'resolved' && p.id)) {
+              onApproval?.(p);
+            }
+            continue;
+          }
           const p = JSON.parse(data) as Partial<ChatMessageItem>;
           if (typeof p.id === 'string' && typeof p.ts === 'number' && isRole(p.role) && typeof p.text === 'string') {
             onMessage({ id: p.id, ts: p.ts, role: p.role, text: p.text });
