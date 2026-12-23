@@ -2,7 +2,7 @@ import type { JudgeProvider } from '@kero/shared';
 import type { EventBus } from '../event-bus.ts';
 import { runGovernanceGate } from './governance-gate.ts';
 import { runPerceptionGate } from './perception-gate.ts';
-import { runRetrievalGate } from './retrieval-gate.ts';
+import { runRetrievalGate, runRetrievalGateSplit, type RetrievedMemory } from './retrieval-gate.ts';
 
 export interface MemorySystemOptions {
   readonly bus: EventBus;
@@ -25,6 +25,10 @@ export class MemorySystem {
 
   retrieve(userText: string): Promise<string> {
     return runRetrievalGate(this.judge, this.filePath, userText);
+  }
+
+  retrieveSplit(userText: string): Promise<RetrievedMemory> {
+    return runRetrievalGateSplit(this.judge, this.filePath, userText);
   }
 
   processMessage(userText: string, causeEventId: string): Promise<void> {
@@ -57,4 +61,4 @@ export {
   type GovernanceAction,
   type GovernanceResult,
 } from './governance-gate.ts';
-export { runRetrievalGate } from './retrieval-gate.ts';
+export { runRetrievalGate, runRetrievalGateSplit, type RetrievedMemory } from './retrieval-gate.ts';

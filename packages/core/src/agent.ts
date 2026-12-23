@@ -1,14 +1,13 @@
-import { readFile } from 'node:fs/promises';
 import type {
   Channel,
   ChatMessage,
   Decision,
-  KeroEvent,
   ModelProvider,
   Tool,
   ToolCall,
   ToolDefinition,
 } from '@kero/shared';
+import { ContextManager, DEFAULT_THREAD_ID } from './context.ts';
 import type { EventBus } from './event-bus.ts';
 import type { MemorySystem } from './memory/index.ts';
 
@@ -22,54 +21,62 @@ export interface AgentOptions {
   /** 每轮动态读取的 Markdown 人格/规则文件路径，不存在则跳过 */
   readonly profileFiles?: readonly string[];
   readonly memory?: MemorySystem;
-  /** 最多带入最近多少条历史对话（不含当前这句），默认 20 */
-  readonly historyLimit?: number;
+  /** 可选自定义上下文管理器（缺省由 Agent 按默认预算构造） */
+  readonly context?: ContextManager;
   /** 可供模型调用的工具列表（core / extension 共用同一执行契约） */
   readonly tools?: readonly Tool[];
   /** 工具执行前拦截钩子（返回 allow / ask / deny，缺省直接放行） */
   readonly beforeToolCall?: BeforeToolCallHook;
   /** 单次回复最多允许几轮工具调用，防止死循环，默认 5 */
   readonly maxToolSteps?: number;
+  /** 单次工具输出最大字符数，超出截断防止撑爆上下文，默认 8000 */
+  readonly maxToolOutputChars?: number;
 }
 
-const DEFAULT_HISTORY_LIMIT = 20;
 const DEFAULT_MAX_TOOL_STEPS = 5;
+const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8_000;
 const USER_SAID = 'user.said';
 const AGENT_REPLIED = 'agent.replied';
 const TOOL_CALLED = 'tool.called';
 
-function extractText(event: KeroEvent): string | undefined {
-  if (typeof event.data !== 'object' || event.data === null || !('text' in event.data)) {
-    return undefined;
-  }
-  const text = (event.data as { text: unknown }).text;
-  return typeof text === 'string' ? text : undefined;
+function truncateOutput(output: string, maxChars: number): string {
+  if (output.length <= maxChars) return output;
+  return `${output.slice(0, maxChars)}\n\n...（工具输出已截断，原长 ${output.length} 字符）`;
 }
 
-/** 极简 Agent：收输入 → 落库 → 查历史 → 调模型（按需循环调工具）→ 回复并落库。 */
+/** 极简 Agent：收输入 → 落库 → 上下文管理组装 → 调模型（按需循环调工具）→ 回复落库 → 异步记忆/压缩。 */
 export class Agent {
   private readonly bus: EventBus;
   private readonly model: ModelProvider;
   private readonly channel: Channel;
-  private readonly systemPrompt: string | undefined;
-  private readonly profileFiles: readonly string[];
+  private readonly context: ContextManager;
   private readonly memory: MemorySystem | undefined;
-  private readonly historyLimit: number;
   private readonly tools: Map<string, Tool>;
   private readonly toolDefinitions: ToolDefinition[];
   private readonly beforeToolCall: BeforeToolCallHook | undefined;
   private readonly maxToolSteps: number;
+  private readonly maxToolOutputChars: number;
 
   constructor(options: AgentOptions) {
     this.bus = options.bus;
     this.model = options.model;
     this.channel = options.channel;
-    this.systemPrompt = options.systemPrompt;
-    this.profileFiles = options.profileFiles ?? [];
     this.memory = options.memory;
-    this.historyLimit = Math.max(0, Math.floor(options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
+    this.context =
+      options.context ??
+      new ContextManager({
+        bus: options.bus,
+        model: options.model,
+        ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
+        ...(options.profileFiles !== undefined ? { profileFiles: options.profileFiles } : {}),
+        ...(options.memory !== undefined ? { memory: options.memory } : {}),
+      });
     this.beforeToolCall = options.beforeToolCall;
     this.maxToolSteps = Math.max(0, Math.floor(options.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS));
+    this.maxToolOutputChars = Math.max(
+      200,
+      Math.floor(options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS),
+    );
     this.tools = new Map();
     this.toolDefinitions = [];
 
@@ -86,33 +93,28 @@ export class Agent {
     }
   }
 
-  async handleMessage(text: string, source = 'user'): Promise<string> {
+  async handleMessage(
+    text: string,
+    source = 'user',
+    threadId = DEFAULT_THREAD_ID,
+  ): Promise<string> {
+    const normalizedThreadId = threadId.trim() || DEFAULT_THREAD_ID;
+    const threadField =
+      normalizedThreadId === DEFAULT_THREAD_ID ? {} : { threadId: normalizedThreadId };
+
     const userEvent = await this.bus.emit({
       type: USER_SAID,
       source,
-      data: { text },
+      data: { text, ...threadField },
     });
 
-    const [history, profileBlocks, memoryBlock] = await Promise.all([
-      this.loadHistory(userEvent.id),
-      this.loadProfileBlocks(),
-      this.memory ? this.memory.retrieve(text) : Promise.resolve(''),
-    ]);
-    const messages: ChatMessage[] = [];
-    const systemParts: string[] = [...profileBlocks];
-    if (this.systemPrompt) systemParts.push(this.systemPrompt);
-    if (memoryBlock) systemParts.push(memoryBlock);
-    if (systemParts.length > 0) {
-      messages.push({ role: 'system', content: systemParts.join('\n\n') });
-    }
-    messages.push(...history, { role: 'user', content: text });
-
+    const messages = await this.context.buildMessages(text, userEvent.id, normalizedThreadId);
     const reply = await this.runModelLoop(messages, userEvent.id);
 
     await this.bus.emit({
       type: AGENT_REPLIED,
       source: 'kero-agent',
-      data: { text: reply },
+      data: { text: reply, ...threadField },
       cause: userEvent.id,
     });
     await this.channel.send(reply);
@@ -122,6 +124,10 @@ export class Agent {
         console.error('[kero-memory]', err instanceof Error ? err.message : String(err));
       });
     }
+    void this.context.maybeCompact(normalizedThreadId).catch((err: unknown) => {
+      console.error('[kero-context]', err instanceof Error ? err.message : String(err));
+    });
+
     return reply;
   }
 
@@ -143,12 +149,12 @@ export class Agent {
       });
 
       for (const call of calls) {
-        const content = await this.executeToolCall(call, causeId);
+        const rawOutput = await this.executeToolCall(call, causeId);
         messages.push({
           role: 'tool',
           toolCallId: call.id,
           name: call.name,
-          content,
+          content: truncateOutput(rawOutput, this.maxToolOutputChars),
         });
       }
     }
@@ -174,7 +180,8 @@ export class Agent {
     if (this.beforeToolCall) {
       const decision = await this.beforeToolCall(call, tool);
       if (decision !== 'allow') {
-        const error = decision === 'ask' ? `工具 ${call.name} 需要用户确认` : `工具 ${call.name} 被拒绝执行`;
+        const error =
+          decision === 'ask' ? `工具 ${call.name} 需要用户确认` : `工具 ${call.name} 被拒绝执行`;
         await this.bus.emit({
           type: TOOL_CALLED,
           source: 'kero-agent',
@@ -204,54 +211,5 @@ export class Agent {
       });
       return `错误：${error}`;
     }
-  }
-
-  private async loadProfileBlocks(): Promise<string[]> {
-    if (this.profileFiles.length === 0) return [];
-    const blocks: string[] = [];
-    for (const filePath of this.profileFiles) {
-      try {
-        const text = (await readFile(filePath, 'utf8')).trim();
-        if (text) blocks.push(text);
-      } catch (err: unknown) {
-        if (
-          typeof err === 'object' &&
-          err !== null &&
-          'code' in err &&
-          (err as { code?: unknown }).code === 'ENOENT'
-        ) {
-          continue;
-        }
-        throw err;
-      }
-    }
-    return blocks;
-  }
-
-  private async loadHistory(excludeId: string): Promise<ChatMessage[]> {
-    if (this.historyLimit === 0) return [];
-
-    // 分别按倒序取最近的 user.said 与 agent.replied，避免被其他大量事件挤掉对话历史
-    const queryLimit = this.historyLimit + 1;
-    const [userEvents, agentEvents] = await Promise.all([
-      this.bus.query({ type: USER_SAID, order: 'desc', limit: queryLimit }),
-      this.bus.query({ type: AGENT_REPLIED, order: 'desc', limit: queryLimit }),
-    ]);
-
-    const merged = [...userEvents, ...agentEvents]
-      .filter((event) => event.id !== excludeId)
-      .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id))
-      .slice(-this.historyLimit);
-
-    const messages: ChatMessage[] = [];
-    for (const event of merged) {
-      const content = extractText(event);
-      if (content === undefined) continue;
-      messages.push({
-        role: event.type === USER_SAID ? 'user' : 'assistant',
-        content,
-      });
-    }
-    return messages;
   }
 }

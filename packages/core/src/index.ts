@@ -7,7 +7,13 @@ export {
   type EventSummarizer,
   type WindowDuration,
 } from './activity.ts';
-export { Agent, type AgentOptions } from './agent.ts';
+export { Agent, type AgentOptions, type BeforeToolCallHook } from './agent.ts';
+export {
+  ContextManager,
+  DEFAULT_THREAD_ID,
+  estimateTokens,
+  type ContextManagerOptions,
+} from './context.ts';
 export {
   EventBus,
   type EventBusOptions,

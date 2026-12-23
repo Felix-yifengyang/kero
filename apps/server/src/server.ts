@@ -3,7 +3,14 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, createQueryTool, EventBus, MemorySystem, Pulse } from '@kero/core';
+import {
+  Agent,
+  ContextManager,
+  createQueryTool,
+  EventBus,
+  MemorySystem,
+  Pulse,
+} from '@kero/core';
 import type { Channel, EventQuery, KeroEvent, NewEvent } from '@kero/shared';
 import { createDeepSeekModel } from './deepseek.ts';
 import { createJevJudge } from './jev.ts';
@@ -272,15 +279,20 @@ async function handleRequest(
     const record = parseObjectBody(await readJsonBody(req));
     const text = record['text'];
     const source = record['source'];
+    const threadId = record['threadId'];
     if (typeof text !== 'string' || !text.trim()) {
       throw new HttpError(400, 'text 必须是非空字符串');
     }
     if (source !== undefined && (typeof source !== 'string' || !source.trim())) {
       throw new HttpError(400, 'source 必须是非空字符串');
     }
+    if (threadId !== undefined && (typeof threadId !== 'string' || !threadId.trim())) {
+      throw new HttpError(400, 'threadId 必须是非空字符串');
+    }
     const reply = await deps.agent.handleMessage(
       text.trim(),
       typeof source === 'string' ? source.trim() : 'user',
+      typeof threadId === 'string' ? threadId.trim() : undefined,
     );
     sendJson(res, 200, { reply });
     return;
@@ -383,15 +395,20 @@ async function main(): Promise<void> {
     console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
   }
 
-  const nowText = new Date().toLocaleString('zh-CN', { hour12: false });
+  const context = new ContextManager({
+    bus,
+    model,
+    profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')],
+    ...(memory ? { memory } : {}),
+  });
+
   const agent = new Agent({
     bus,
     model,
     channel: eventChannel,
     tools,
+    context,
     ...(memory ? { memory } : {}),
-    profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')],
-    systemPrompt: `启动时间：${nowText}（东八区）。`,
   });
 
   const pulse = new Pulse({
