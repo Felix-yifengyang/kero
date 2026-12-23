@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type {
   Channel,
   ChatMessage,
@@ -15,6 +16,8 @@ export interface AgentOptions {
   readonly model: ModelProvider;
   readonly channel: Channel;
   readonly systemPrompt?: string;
+  /** 每轮动态读取的 Markdown 人格/规则文件路径，不存在则跳过 */
+  readonly profileFiles?: readonly string[];
   readonly memory?: MemorySystem;
   /** 最多带入最近多少条历史对话（不含当前这句），默认 20 */
   readonly historyLimit?: number;
@@ -44,6 +47,7 @@ export class Agent {
   private readonly model: ModelProvider;
   private readonly channel: Channel;
   private readonly systemPrompt: string | undefined;
+  private readonly profileFiles: readonly string[];
   private readonly memory: MemorySystem | undefined;
   private readonly historyLimit: number;
   private readonly tools: Map<string, Tool>;
@@ -55,6 +59,7 @@ export class Agent {
     this.model = options.model;
     this.channel = options.channel;
     this.systemPrompt = options.systemPrompt;
+    this.profileFiles = options.profileFiles ?? [];
     this.memory = options.memory;
     this.historyLimit = Math.max(0, Math.floor(options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
     this.maxToolSteps = Math.max(0, Math.floor(options.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS));
@@ -81,12 +86,13 @@ export class Agent {
       data: { text },
     });
 
-    const [history, memoryBlock] = await Promise.all([
+    const [history, profileBlocks, memoryBlock] = await Promise.all([
       this.loadHistory(userEvent.id),
+      this.loadProfileBlocks(),
       this.memory ? this.memory.retrieve(text) : Promise.resolve(''),
     ]);
     const messages: ChatMessage[] = [];
-    const systemParts: string[] = [];
+    const systemParts: string[] = [...profileBlocks];
     if (this.systemPrompt) systemParts.push(this.systemPrompt);
     if (memoryBlock) systemParts.push(memoryBlock);
     if (systemParts.length > 0) {
@@ -177,6 +183,28 @@ export class Agent {
       });
       return `错误：${error}`;
     }
+  }
+
+  private async loadProfileBlocks(): Promise<string[]> {
+    if (this.profileFiles.length === 0) return [];
+    const blocks: string[] = [];
+    for (const filePath of this.profileFiles) {
+      try {
+        const text = (await readFile(filePath, 'utf8')).trim();
+        if (text) blocks.push(text);
+      } catch (err: unknown) {
+        if (
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: unknown }).code === 'ENOENT'
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return blocks;
   }
 
   private async loadHistory(excludeId: string): Promise<ChatMessage[]> {

@@ -390,10 +390,8 @@ async function main(): Promise<void> {
     channel: eventChannel,
     tools,
     ...(memory ? { memory } : {}),
-    systemPrompt: [
-      `你是 Kero，简洁、自然地用中文和用户对话。启动时间：${nowText}（东八区）。`,
-      '可用工具：query（查内部事件记录）、read/write/edit（读写 data/ 目录内的文件）、search（抓取 http/https 网页正文）。',
-    ].join('\n'),
+    profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')],
+    systemPrompt: `启动时间：${nowText}（东八区）。`,
   });
 
   const pulse = new Pulse({
