@@ -14,5 +14,17 @@ export {
   type EventErrorHandler,
   type EventHandler,
 } from './event-bus.ts';
+export {
+  MemorySystem,
+  loadMemoryEntries,
+  parseMemoryMarkdown,
+  type GovernanceAction,
+  type GovernanceResult,
+  type MemoryCandidate,
+  type MemoryEntry,
+  type MemoryKind,
+  type MemorySystemOptions,
+  type PerceivedKind,
+} from './memory/index.ts';
 export { Pulse, type PulseOptions } from './pulse.ts';
 export { createQueryTool } from './tools/query.ts';

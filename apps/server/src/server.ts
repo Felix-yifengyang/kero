@@ -3,9 +3,10 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, createQueryTool, EventBus, Pulse } from '@kero/core';
+import { Agent, createQueryTool, EventBus, MemorySystem, Pulse } from '@kero/core';
 import type { Channel, EventQuery, KeroEvent, NewEvent } from '@kero/shared';
 import { createDeepSeekModel } from './deepseek.ts';
+import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
@@ -331,6 +332,9 @@ async function main(): Promise<void> {
   const host = process.env['KERO_HOST']?.trim() || DEFAULT_HOST;
   const port = parsePort(process.env['KERO_PORT']?.trim());
   const token = process.env['KERO_TOKEN']?.trim() || undefined;
+  const jevApiKey = process.env['JEV_API_KEY']?.trim() || undefined;
+  const jevBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim() || undefined;
+  const jevModel = process.env['JEV_MODEL']?.trim() || undefined;
   const corsOrigins = (process.env['KERO_CORS_ORIGIN'] ?? '')
     .split(',')
     .map((item) => item.trim())
@@ -363,12 +367,29 @@ async function main(): Promise<void> {
     async send(): Promise<void> {},
   };
 
+  const memory =
+    jevApiKey && jevBaseUrl && jevModel
+      ? new MemorySystem({
+          bus,
+          judge: createJevJudge({
+            apiKey: jevApiKey,
+            baseUrl: jevBaseUrl,
+            model: jevModel,
+          }),
+          filePath: resolve(dataDir, 'MEMORY.md'),
+        })
+      : undefined;
+  if (!memory) {
+    console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
+  }
+
   const nowText = new Date().toLocaleString('zh-CN', { hour12: false });
   const agent = new Agent({
     bus,
     model,
     channel: eventChannel,
     tools,
+    ...(memory ? { memory } : {}),
     systemPrompt: [
       `你是 Kero，简洁、自然地用中文和用户对话。启动时间：${nowText}（东八区）。`,
       '可用工具：query（查内部事件记录）、read/write/edit（读写 data/ 目录内的文件）、search（抓取 http/https 网页正文）。',

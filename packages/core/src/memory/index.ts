@@ -1,0 +1,60 @@
+import type { JudgeProvider } from '@kero/shared';
+import type { EventBus } from '../event-bus.ts';
+import { runGovernanceGate } from './governance-gate.ts';
+import { runPerceptionGate } from './perception-gate.ts';
+import { runRetrievalGate } from './retrieval-gate.ts';
+
+export interface MemorySystemOptions {
+  readonly bus: EventBus;
+  readonly judge: JudgeProvider;
+  readonly filePath: string;
+}
+
+/** 三道门记忆系统：回复前走检索门，回复后串行异步走过滤门 → 治理门。 */
+export class MemorySystem {
+  private readonly bus: EventBus;
+  private readonly judge: JudgeProvider;
+  private readonly filePath: string;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  constructor(options: MemorySystemOptions) {
+    this.bus = options.bus;
+    this.judge = options.judge;
+    this.filePath = options.filePath;
+  }
+
+  retrieve(userText: string): Promise<string> {
+    return runRetrievalGate(this.judge, this.filePath, userText);
+  }
+
+  processMessage(userText: string, causeEventId: string): Promise<void> {
+    const task = this.writeChain.then(async () => {
+      const candidate = await runPerceptionGate(this.judge, userText, causeEventId);
+      if (!candidate) return;
+      await runGovernanceGate(this.judge, this.bus, this.filePath, candidate);
+    });
+    this.writeChain = task.catch(() => {});
+    return task;
+  }
+}
+
+export {
+  formatMemoryMarkdown,
+  loadMemoryEntries,
+  parseMemoryMarkdown,
+  saveMemoryEntries,
+  type MemoryEntry,
+  type MemoryKind,
+} from './memory-file.ts';
+export {
+  passesPreFilter,
+  runPerceptionGate,
+  type MemoryCandidate,
+  type PerceivedKind,
+} from './perception-gate.ts';
+export {
+  runGovernanceGate,
+  type GovernanceAction,
+  type GovernanceResult,
+} from './governance-gate.ts';
+export { runRetrievalGate } from './retrieval-gate.ts';

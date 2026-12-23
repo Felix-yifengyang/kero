@@ -32,6 +32,55 @@ export interface ModelProvider {
   chat(messages: readonly ChatMessage[], options?: ChatOptions): Promise<ChatResult>;
 }
 
+export interface JudgeNoulQuestion {
+  readonly type: 'noul';
+  readonly instructions: string;
+  readonly criteria?: { readonly true: string; readonly false: string };
+}
+
+export interface JudgeChoiceQuestion {
+  readonly type: 'choice';
+  readonly instructions: string;
+  readonly criteria: Record<string, string | null>;
+}
+
+export interface JudgeScoreQuestion {
+  readonly type: 'score';
+  readonly instructions: string;
+  readonly criteria: readonly string[];
+}
+
+export type JudgeQuestion = JudgeNoulQuestion | JudgeChoiceQuestion | JudgeScoreQuestion;
+
+export interface JudgeNoulAnswer {
+  readonly type: 'noul';
+  readonly noul: number;
+}
+
+export interface JudgeChoiceAnswer {
+  readonly type: 'choice';
+  readonly choice: string;
+  readonly probabilities: Record<string, number>;
+  readonly confidence: number;
+}
+
+export interface JudgeScoreAnswer {
+  readonly type: 'score';
+  readonly score: number;
+  readonly probabilities: readonly number[];
+  readonly confidence: number;
+}
+
+export type JudgeAnswer = JudgeNoulAnswer | JudgeChoiceAnswer | JudgeScoreAnswer;
+
+export interface JudgeProvider {
+  readonly name: string;
+  judge(
+    state: unknown,
+    questions: Record<string, JudgeQuestion>,
+  ): Promise<Record<string, JudgeAnswer>>;
+}
+
 export interface EventStore {
   append<TType extends string, TData>(
     event: NewEvent<TType, TData>,

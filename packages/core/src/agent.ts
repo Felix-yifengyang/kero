@@ -8,12 +8,14 @@ import type {
   ToolDefinition,
 } from '@kero/shared';
 import type { EventBus } from './event-bus.ts';
+import type { MemorySystem } from './memory/index.ts';
 
 export interface AgentOptions {
   readonly bus: EventBus;
   readonly model: ModelProvider;
   readonly channel: Channel;
   readonly systemPrompt?: string;
+  readonly memory?: MemorySystem;
   /** 最多带入最近多少条历史对话（不含当前这句），默认 20 */
   readonly historyLimit?: number;
   /** 可供模型调用的原子工具列表 */
@@ -42,6 +44,7 @@ export class Agent {
   private readonly model: ModelProvider;
   private readonly channel: Channel;
   private readonly systemPrompt: string | undefined;
+  private readonly memory: MemorySystem | undefined;
   private readonly historyLimit: number;
   private readonly tools: Map<string, Tool>;
   private readonly toolDefinitions: ToolDefinition[];
@@ -52,6 +55,7 @@ export class Agent {
     this.model = options.model;
     this.channel = options.channel;
     this.systemPrompt = options.systemPrompt;
+    this.memory = options.memory;
     this.historyLimit = Math.max(0, Math.floor(options.historyLimit ?? DEFAULT_HISTORY_LIMIT));
     this.maxToolSteps = Math.max(0, Math.floor(options.maxToolSteps ?? DEFAULT_MAX_TOOL_STEPS));
     this.tools = new Map();
@@ -77,10 +81,16 @@ export class Agent {
       data: { text },
     });
 
-    const history = await this.loadHistory(userEvent.id);
+    const [history, memoryBlock] = await Promise.all([
+      this.loadHistory(userEvent.id),
+      this.memory ? this.memory.retrieve(text) : Promise.resolve(''),
+    ]);
     const messages: ChatMessage[] = [];
-    if (this.systemPrompt) {
-      messages.push({ role: 'system', content: this.systemPrompt });
+    const systemParts: string[] = [];
+    if (this.systemPrompt) systemParts.push(this.systemPrompt);
+    if (memoryBlock) systemParts.push(memoryBlock);
+    if (systemParts.length > 0) {
+      messages.push({ role: 'system', content: systemParts.join('\n\n') });
     }
     messages.push(...history, { role: 'user', content: text });
 
@@ -93,6 +103,12 @@ export class Agent {
       cause: userEvent.id,
     });
     await this.channel.send(reply);
+
+    if (this.memory) {
+      void this.memory.processMessage(text, userEvent.id).catch((err: unknown) => {
+        console.error('[kero-memory]', err instanceof Error ? err.message : String(err));
+      });
+    }
     return reply;
   }
 
