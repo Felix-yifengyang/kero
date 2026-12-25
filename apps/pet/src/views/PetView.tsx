@@ -1,7 +1,8 @@
-import { type PointerEvent, useMemo, useRef, useState } from 'react';
+import { type PointerEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { KeroApi } from '@kero/client';
-import { isTauri, openPetMenu, startDrag, toggleChat } from '../lib/desktop.ts';
+import { isTauri, openPetMenu, toggleChat } from '../lib/desktop.ts';
 import { ChatView } from './ChatView.tsx';
+import { ActionBar } from '../components/ActionBar.tsx';
 import { type PetAction, PixelPet } from '../components/PixelPet.tsx';
 import { QuickInput } from '../components/QuickInput.tsx';
 import { SpeechBubble } from '../components/SpeechBubble.tsx';
@@ -19,6 +20,15 @@ const TOKEN_KEY = 'kero_token';
 const resolveServerUrl = () =>
   (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
 
+interface DragOrigin {
+  pointerId: number;
+  clientX: number;
+  clientY: number;
+  screenX: number;
+  screenY: number;
+  dragged: boolean;
+}
+
 export function PetView() {
   const serverUrl = useMemo(resolveServerUrl, []);
   const token = useMemo(() => {
@@ -29,7 +39,12 @@ export function PetView() {
   const [inputOpen, setInputOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [browserChatOpen, setBrowserChatOpen] = useState(false);
-  const dragOriginRef = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
+  const dragOriginRef = useRef<DragOrigin | null>(null);
+  const leaveTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => {
+    if (leaveTimerRef.current !== undefined) window.clearTimeout(leaveTimerRef.current);
+  }, []);
 
   const stream = usePetStream({ api, pauseAutoHide: hovered || inputOpen });
   const expanded = stream.bubbleVisible || inputOpen;
@@ -38,36 +53,76 @@ export function PetView() {
     paused: hovered || inputOpen || stream.thinking || stream.speaking || expanded,
   });
 
-  const action: PetAction = stream.thinking || stream.sending
-    ? 'think'
-    : stream.speaking
-      ? 'talk'
-      : stream.bubble || hovered || inputOpen
-        ? 'idle'
-        : walker.walkEnabled && walker.mode === 'walk'
-          ? 'walk'
-          : 'sit';
+  const action: PetAction = walker.airState === 'grab'
+    ? 'grab'
+    : walker.airState === 'fall'
+      ? 'fall'
+      : stream.thinking || stream.sending
+        ? 'think'
+        : stream.speaking
+          ? 'talk'
+          : stream.bubble || hovered || inputOpen
+            ? 'idle'
+            : walker.walkEnabled && walker.mode === 'walk'
+              ? 'walk'
+              : 'sit';
+
+  const onMouseEnter = () => {
+    if (leaveTimerRef.current !== undefined) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = undefined;
+    }
+    setHovered(true);
+  };
+
+  const onMouseLeave = () => {
+    if (leaveTimerRef.current !== undefined) window.clearTimeout(leaveTimerRef.current);
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = undefined;
+      setHovered(false);
+    }, 160);
+  };
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    dragOriginRef.current = { x: e.clientX, y: e.clientY, dragged: false };
+    dragOriginRef.current = {
+      pointerId: e.pointerId,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      dragged: false,
+    };
   };
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const o = dragOriginRef.current;
-    if (!o || o.dragged) return;
-    if (Math.hypot(e.clientX - o.x, e.clientY - o.y) > 4) {
+    if (!o || o.pointerId !== e.pointerId) return;
+    if (!o.dragged) {
+      if (Math.hypot(e.clientX - o.clientX, e.clientY - o.clientY) <= 4) return;
       o.dragged = true;
-      walker.markDragging();
-      void startDrag();
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      setInputOpen(false);
+      walker.beginGrab(o.screenX, o.screenY);
+    }
+    walker.updateGrab(e.screenX, e.screenY);
+  };
+
+  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    const o = dragOriginRef.current;
+    if (!o || o.pointerId !== e.pointerId) return;
+    dragOriginRef.current = null;
+    if (o.dragged) {
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      walker.endGrab();
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerCancel = (e: PointerEvent<HTMLDivElement>) => {
     const o = dragOriginRef.current;
+    if (!o || o.pointerId !== e.pointerId) return;
     dragOriginRef.current = null;
-    if (!o || o.dragged) return;
-    setInputOpen((v) => !v);
+    if (o.dragged) walker.endGrab();
   };
 
   const onContextMenu = (e: React.MouseEvent) => {
@@ -76,22 +131,40 @@ export function PetView() {
     else setBrowserChatOpen((v) => !v);
   };
 
+  const openHistory = () => {
+    if (isTauri()) void toggleChat();
+    else setBrowserChatOpen((v) => !v);
+  };
+
   const winW = expanded ? EXPANDED_W : COMPACT_W;
   const winH = expanded ? EXPANDED_H : COMPACT_H;
   const spriteLeft = Math.max(4, Math.min(winW - PET_BOX - 4, walker.petLocalX - PET_BOX / 2));
+  const showBar = hovered && walker.airState === 'ground' && !inputOpen;
 
   const petStageNode = (
     <div
       className="relative h-full w-full"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
       onContextMenu={onContextMenu}
     >
       {stream.bubbleVisible && stream.bubble && (
         <SpeechBubble
           bubble={stream.bubble}
-          bottom={inputOpen ? 128 : 90}
+          bottom={inputOpen ? 128 : showBar ? 122 : 90}
           onClose={stream.dismissBubble}
+        />
+      )}
+
+      {showBar && (
+        <ActionBar
+          centerX={spriteLeft + PET_BOX / 2}
+          winW={winW}
+          bottom={82}
+          walkEnabled={walker.walkEnabled}
+          onTalk={() => setInputOpen(true)}
+          onHistory={openHistory}
+          onToggleWalk={walker.toggleWalk}
         />
       )}
 
@@ -99,8 +172,10 @@ export function PetView() {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={() => { dragOriginRef.current = null; }}
-        className="absolute flex cursor-pointer items-end justify-center active:cursor-grabbing"
+        onPointerCancel={onPointerCancel}
+        className={`absolute flex items-end justify-center ${
+          walker.airState === 'grab' ? 'cursor-grabbing' : 'cursor-grab'
+        }`}
         style={{ left: spriteLeft, bottom: inputOpen ? 42 : 4, width: PET_BOX, height: PET_BOX }}
       >
         <PixelPet
@@ -109,7 +184,7 @@ export function PetView() {
           offline={!stream.online}
           hasApproval={stream.pendingCount > 0}
           size={76}
-          onApprovalClick={() => void (isTauri() ? toggleChat() : setBrowserChatOpen(true))}
+          onApprovalClick={openHistory}
         />
       </div>
 
@@ -133,8 +208,9 @@ export function PetView() {
         </div>
       )}
       <div
-        className="absolute bottom-10"
+        className="absolute"
         style={{
+          bottom: 40 + walker.browserY,
           left: Math.max(0, Math.min(window.innerWidth - winW, walker.browserX - winW / 2)),
           width: winW,
           height: winH,

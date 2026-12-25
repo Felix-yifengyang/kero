@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 
-export type PetAction = 'idle' | 'walk' | 'sit' | 'talk' | 'think';
+export type PetAction = 'idle' | 'walk' | 'sit' | 'talk' | 'think' | 'grab' | 'fall';
 export type PetFacing = 'left' | 'right';
 
 export interface PetSpriteProps {
@@ -173,6 +173,68 @@ const THINK_FRAME = [
   '.ooo......ooo...',
 ];
 
+const GRAB_FRAMES = [
+  [
+    '..ooo....ooo....',
+    '.owwwo..owwwo...',
+    '.owowo..owowo...',
+    '.ohggooohggo....',
+    'oghhgggggggho...',
+    'ogpggmmmgggpo...',
+    '.oggdbbbbdggo...',
+    '.odgbbbbbbgdo...',
+    '.odgbbbbbbgdo...',
+    '..ogdo..odgo....',
+    '..ogo....ogo....',
+    '..oo......oo....',
+  ],
+  [
+    '..ooo....ooo....',
+    '.owwwo..owwwo...',
+    '.owowo..owowo...',
+    '.ohggooohggo....',
+    'oghhgggggggho...',
+    'ogpggmmmgggpo...',
+    '.oggdbbbbdggo...',
+    '.odgbbbbbbgdo...',
+    '.odgbbbbbbgdo...',
+    '.ogo.o..o.ogo...',
+    '.oo........oo...',
+    '................',
+  ],
+];
+
+const FALL_FRAMES = [
+  [
+    '..ooo....ooo....',
+    '.owwwo..owwwo...',
+    '.owkwo..owkwo...',
+    '.ohggooohggo....',
+    'oghhgggggggho...',
+    'ogpggkggkggpo...',
+    'oggdbbbbbbdgo...',
+    'odgbbbbbbbbdo...',
+    '.oggdbbbbdggo...',
+    'ogo..oooo..ogo..',
+    'oo..........oo..',
+    '................',
+  ],
+  [
+    '..ooo....ooo....',
+    '.owwwo..owwwo...',
+    '.owkwo..owkwo...',
+    '.ohggooohggo....',
+    'oghhgggggggho...',
+    'ogpggmggmggpo...',
+    'oggdbbbbbbdgo...',
+    'odgbbbbbbbbdo...',
+    '.oggdbbbbdggo...',
+    'ogdo.oooo.odgo..',
+    'ooo........ooo..',
+    '................',
+  ],
+];
+
 function renderRuns(rows: readonly string[]) {
   const rects: { x: number; y: number; w: number; fill: string }[] = [];
   for (let y = 0; y < rows.length; y++) {
@@ -206,12 +268,25 @@ export function PixelPet({
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    const ms = action === 'walk' ? 160 : action === 'talk' ? 180 : action === 'think' ? 320 : 280;
+    const ms =
+      action === 'grab'
+        ? 140
+        : action === 'fall'
+          ? 150
+          : action === 'walk'
+            ? 160
+            : action === 'talk'
+              ? 180
+              : action === 'think'
+                ? 320
+                : 280;
     const id = window.setInterval(() => setTick((t) => (t + 1) % 24), ms);
     return () => window.clearInterval(id);
   }, [action]);
 
   const frameRows = useMemo(() => {
+    if (action === 'grab') return GRAB_FRAMES[tick % GRAB_FRAMES.length]!;
+    if (action === 'fall') return FALL_FRAMES[tick % FALL_FRAMES.length]!;
     if (action === 'walk') return WALK_FRAMES[tick % WALK_FRAMES.length]!;
     if (action === 'talk') return tick % 2 === 0 ? TALK_OPEN : IDLE_FRAME;
     if (action === 'think') return THINK_FRAME;
@@ -221,6 +296,7 @@ export function PixelPet({
 
   const rects = useMemo(() => renderRuns(frameRows), [frameRows]);
   const bobY = (action === 'talk' && tick % 2 === 0) || (action === 'idle' && tick % 8 < 4) ? -1 : 0;
+  const airborne = action === 'grab' || action === 'fall';
 
   return (
     <div
@@ -265,8 +341,8 @@ export function PixelPet({
           transform: `${facing === 'left' ? 'scaleX(-1) ' : ''}translateY(${bobY}px)`,
         }}
       >
-        {/* 脚下像素阴影 */}
-        <rect x="2" y="14" width="11" height="1" fill="#1f3a2e" opacity="0.22" />
+        {/* 脚下像素阴影（空中隐藏） */}
+        {!airborne && <rect x="2" y="14" width="11" height="1" fill="#1f3a2e" opacity="0.22" />}
         {rects.map((r, i) => (
           <rect key={i} x={r.x} y={r.y} width={r.w} height={1} fill={r.fill} />
         ))}

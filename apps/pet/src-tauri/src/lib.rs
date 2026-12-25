@@ -6,14 +6,15 @@ use tauri::{
     WindowEvent,
 };
 
-const COMPACT_W: f64 = 104.0;
-const COMPACT_H: f64 = 104.0;
-const HALF_PET: f64 = 52.0;
+const COMPACT_W: f64 = 108.0;
+const COMPACT_H: f64 = 118.0;
+const HALF_PET: f64 = 54.0;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PetStage {
     left: f64,
+    top: f64,
     right: f64,
     bottom: f64,
     center_x: f64,
@@ -70,6 +71,7 @@ fn apply_pet_placement(
 
     Ok(PetStage {
         left,
+        top,
         right,
         bottom,
         center_x: clamped_center,
@@ -108,7 +110,7 @@ fn get_pet_stage(app: AppHandle) -> Result<PetStage, String> {
     let pet = app
         .get_webview_window("pet")
         .ok_or_else(|| "pet 窗口不存在".to_string())?;
-    let (left, _top, right, bottom, scale) =
+    let (left, top, right, bottom, scale) =
         monitor_work_bounds(&pet).ok_or_else(|| "无法获取显示器工作区".to_string())?;
     let pos = pet.outer_position().map_err(|e| e.to_string())?;
     let size = pet.outer_size().map_err(|e| e.to_string())?;
@@ -118,6 +120,7 @@ fn get_pet_stage(app: AppHandle) -> Result<PetStage, String> {
     let center_x = win_x + width / 2.0;
     Ok(PetStage {
         left,
+        top,
         right,
         bottom,
         center_x,
@@ -138,6 +141,32 @@ fn place_pet_window(
         .get_webview_window("pet")
         .ok_or_else(|| "pet 窗口不存在".to_string())?;
     apply_pet_placement(&pet, center_x, width, height)
+}
+
+#[tauri::command]
+fn move_pet_window(app: AppHandle, x: f64, y: f64) -> Result<PetStage, String> {
+    let pet = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "pet 窗口不存在".to_string())?;
+    let (left, top, right, bottom, scale) =
+        monitor_work_bounds(&pet).ok_or_else(|| "无法获取显示器工作区".to_string())?;
+    let (w, h) = pet
+        .outer_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((COMPACT_W, COMPACT_H));
+    let win_x = x.clamp(left, (right - w).max(left));
+    let win_y = y.clamp(top, (bottom - h).max(top));
+    let _ = pet.set_position(LogicalPosition::new(win_x, win_y));
+    Ok(PetStage {
+        left,
+        top,
+        right,
+        bottom,
+        center_x: win_x + w / 2.0,
+        win_x,
+        win_y,
+        pet_local_x: w / 2.0,
+    })
 }
 
 #[tauri::command]
@@ -211,6 +240,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_pet_stage,
             place_pet_window,
+            move_pet_window,
             focus_pet,
             open_pet_menu,
             show_chat,

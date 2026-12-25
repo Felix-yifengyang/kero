@@ -4,6 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 
 export interface PetStage {
   left: number;
+  top: number;
   right: number;
   bottom: number;
   centerX: number;
@@ -36,6 +37,11 @@ export async function placePetWindow(
 ): Promise<PetStage | null> {
   if (!isTauri()) return null;
   return invoke<PetStage>('place_pet_window', { centerX, width, height });
+}
+
+export async function movePetWindow(x: number, y: number): Promise<PetStage | null> {
+  if (!isTauri()) return null;
+  return invoke<PetStage>('move_pet_window', { x, y });
 }
 
 export async function focusPet(): Promise<void> {
