@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, ContextManager, EventBus, MemorySystem, Pulse, TaskScheduler } from '@kero/core';
+import { Agent, ContextManager, EventBus, MemorySystem, TaskScheduler } from '@kero/core';
 import type { Channel, EventQuery, JudgeProvider, KeroEvent, ModelProvider, NewEvent } from '@kero/shared';
 import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
@@ -12,6 +12,7 @@ import { createQueryTool } from './extensions/query.ts';
 import { createScheduleTool } from './extensions/schedule.ts';
 import { createSearchTool, type SearchProvider } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
+import { createPetPulse } from './pet-pulse.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createTavilySearch } from './tavily.ts';
 import { createBashTool } from './tools/bash.ts';
@@ -510,7 +511,13 @@ async function main(): Promise<void> {
   const agent = new Agent({ bus, model, channel: eventChannel, tools, context, beforeToolCall, ...(memory ? { memory } : {}) });
   agentRef = agent;
   await tasks.start();
-  const pulse = new Pulse({ bus, model, channel: eventChannel, ...(judge ? { judge } : {}) });
+  const pulse = createPetPulse({
+    bus,
+    model,
+    channel: eventChannel,
+    ...(judge ? { judge } : {}),
+    ...(memory ? { memory } : {}),
+  });
 
   const broadcast = (event: KeroEvent) => {
     const msg = toPublicMessage(event);

@@ -35,6 +35,18 @@ export class MemorySystem {
     this.writeChain = task.catch(() => {});
     return task;
   }
+
+  processObservation(summaryText: string, causeEventId: string, instructions?: string): Promise<void> {
+    const task = this.writeChain.then(async () => {
+      const candidate = await runPerceptionGate(this.judge, summaryText, causeEventId, {
+        mode: 'observation',
+        ...(instructions !== undefined ? { instructions } : {}),
+      });
+      if (candidate) await runGovernanceGate(this.judge, this.bus, this.filePath, candidate);
+    });
+    this.writeChain = task.catch(() => {});
+    return task;
+  }
 }
 
 export { loadMemoryEntries, parseMemoryMarkdown, type MemoryEntry, type MemoryKind } from './memory-file.ts';
