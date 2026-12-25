@@ -1,6 +1,6 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval } from '@kero/client';
-import { hideChat, startDrag } from '../bridge/desktop.ts';
+import { hideChat, startDrag } from '../lib/desktop.ts';
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 

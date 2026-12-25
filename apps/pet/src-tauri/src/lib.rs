@@ -1,6 +1,83 @@
+use serde::Serialize;
 use tauri::menu::{MenuBuilder, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewWindow,
+    WindowEvent,
+};
+
+const COMPACT_W: f64 = 104.0;
+const COMPACT_H: f64 = 104.0;
+const HALF_PET: f64 = 52.0;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PetStage {
+    left: f64,
+    right: f64,
+    bottom: f64,
+    center_x: f64,
+    win_x: f64,
+    win_y: f64,
+    pet_local_x: f64,
+}
+
+fn monitor_work_bounds(pet: &WebviewWindow) -> Option<(f64, f64, f64, f64, f64)> {
+    let monitor = pet
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| pet.primary_monitor().ok().flatten())?;
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let left = area.position.x as f64 / scale;
+    let top = area.position.y as f64 / scale;
+    let right = left + area.size.width as f64 / scale;
+    let bottom = top + area.size.height as f64 / scale;
+    Some((left, top, right, bottom, scale))
+}
+
+fn apply_pet_placement(
+    pet: &WebviewWindow,
+    center_x: f64,
+    width: f64,
+    height: f64,
+) -> Result<PetStage, String> {
+    let (left, top, right, bottom, scale) =
+        monitor_work_bounds(pet).ok_or_else(|| "无法获取显示器工作区".to_string())?;
+    let min_c = left + HALF_PET;
+    let max_c = (right - HALF_PET).max(min_c);
+    let clamped_center = center_x.clamp(min_c, max_c);
+    let win_x = (clamped_center - width / 2.0).clamp(left, (right - width).max(left));
+    let win_y = (bottom - height).max(top);
+
+    let (cur_w, cur_h) = pet
+        .outer_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((width, height));
+
+    if (cur_w - width).abs() > 0.5 || (cur_h - height).abs() > 0.5 {
+        if height > cur_h || width > cur_w {
+            let _ = pet.set_position(LogicalPosition::new(win_x, win_y));
+            let _ = pet.set_size(LogicalSize::new(width, height));
+        } else {
+            let _ = pet.set_size(LogicalSize::new(width, height));
+            let _ = pet.set_position(LogicalPosition::new(win_x, win_y));
+        }
+    } else {
+        let _ = pet.set_position(LogicalPosition::new(win_x, win_y));
+    }
+
+    Ok(PetStage {
+        left,
+        right,
+        bottom,
+        center_x: clamped_center,
+        win_x,
+        win_y,
+        pet_local_x: clamped_center - win_x,
+    })
+}
 
 fn place_chat_beside_pet(pet: &WebviewWindow, chat: &WebviewWindow) {
     let Ok(pet_pos) = pet.outer_position() else { return };
@@ -27,8 +104,73 @@ fn place_chat_beside_pet(pet: &WebviewWindow, chat: &WebviewWindow) {
 }
 
 #[tauri::command]
+fn get_pet_stage(app: AppHandle) -> Result<PetStage, String> {
+    let pet = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "pet 窗口不存在".to_string())?;
+    let (left, _top, right, bottom, scale) =
+        monitor_work_bounds(&pet).ok_or_else(|| "无法获取显示器工作区".to_string())?;
+    let pos = pet.outer_position().map_err(|e| e.to_string())?;
+    let size = pet.outer_size().map_err(|e| e.to_string())?;
+    let win_x = pos.x as f64 / scale;
+    let win_y = pos.y as f64 / scale;
+    let width = size.width as f64 / scale;
+    let center_x = win_x + width / 2.0;
+    Ok(PetStage {
+        left,
+        right,
+        bottom,
+        center_x,
+        win_x,
+        win_y,
+        pet_local_x: center_x - win_x,
+    })
+}
+
+#[tauri::command]
+fn place_pet_window(
+    app: AppHandle,
+    center_x: f64,
+    width: f64,
+    height: f64,
+) -> Result<PetStage, String> {
+    let pet = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "pet 窗口不存在".to_string())?;
+    apply_pet_placement(&pet, center_x, width, height)
+}
+
+#[tauri::command]
+fn focus_pet(app: AppHandle) {
+    if let Some(pet) = app.get_webview_window("pet") {
+        let _ = pet.set_focus();
+    }
+}
+
+#[tauri::command]
+fn open_pet_menu(app: AppHandle, walking: bool) -> Result<(), String> {
+    let pet = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "pet 窗口不存在".to_string())?;
+    let walk_label = if walking { "暂停散步" } else { "继续散步" };
+    let toggle_walk = MenuItem::with_id(&app, "pet_toggle_walk", walk_label, true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let open_history =
+        MenuItem::with_id(&app, "pet_open_history", "完整对话历史", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let quit = MenuItem::with_id(&app, "pet_quit", "退出", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let menu = MenuBuilder::new(&app)
+        .items(&[&toggle_walk, &open_history, &quit])
+        .build()
+        .map_err(|e| e.to_string())?;
+    pet.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn show_chat(app: AppHandle) {
-    if let (Some(pet), Some(chat)) = (app.get_webview_window("pet"), app.get_webview_window("chat")) {
+    if let (Some(pet), Some(chat)) = (app.get_webview_window("pet"), app.get_webview_window("chat"))
+    {
         place_chat_beside_pet(&pet, &chat);
         let _ = chat.show();
         let _ = chat.set_focus();
@@ -66,7 +208,25 @@ fn toggle_pet(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![show_chat, hide_chat, toggle_chat])
+        .invoke_handler(tauri::generate_handler![
+            get_pet_stage,
+            place_pet_window,
+            focus_pet,
+            open_pet_menu,
+            show_chat,
+            hide_chat,
+            toggle_chat
+        ])
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "pet_toggle_walk" => {
+                if let Some(pet) = app.get_webview_window("pet") {
+                    let _ = pet.emit("pet:toggle-walk", ());
+                }
+            }
+            "pet_open_history" => toggle_chat(app.clone()),
+            "pet_quit" => app.exit(0),
+            _ => {}
+        })
         .on_window_event(|window, event| {
             if window.label() == "chat" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
@@ -76,8 +236,16 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let toggle_pet_item = MenuItem::with_id(app, "toggle_pet", "显示/隐藏桌宠", true, None::<&str>)?;
-            let toggle_chat_item = MenuItem::with_id(app, "toggle_chat", "打开/收起对话", true, None::<&str>)?;
+            if let Some(pet) = app.get_webview_window("pet") {
+                if let Some((_left, _top, right, _bottom, _scale)) = monitor_work_bounds(&pet) {
+                    let _ = apply_pet_placement(&pet, right - 96.0, COMPACT_W, COMPACT_H);
+                }
+            }
+
+            let toggle_pet_item =
+                MenuItem::with_id(app, "toggle_pet", "显示/隐藏桌宠", true, None::<&str>)?;
+            let toggle_chat_item =
+                MenuItem::with_id(app, "toggle_chat", "完整对话历史", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = MenuBuilder::new(app)
                 .items(&[&toggle_pet_item, &toggle_chat_item, &quit_item])

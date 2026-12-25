@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ChatView } from './chat/ChatView.tsx';
-import { PetView } from './pet/PetView.tsx';
+import { ChatView } from './views/ChatView.tsx';
+import { PetView } from './views/PetView.tsx';
 import './index.css';
 
 const root = document.getElementById('root');
