@@ -12,6 +12,7 @@ import { createScheduleTool } from './extensions/schedule.ts';
 import { createSearchTool } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
+import { createTavilySearch } from './tavily.ts';
 import { createBashTool } from './tools/bash.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
@@ -415,6 +416,12 @@ async function main(): Promise<void> {
       );
     },
   });
+  const [tavilyKey, tavilyBase] = [env('TAVILY_API_KEY'), env('TAVILY_BASE_URL')];
+  const searchProvider =
+    tavilyKey && tavilyBase ? createTavilySearch({ apiKey: tavilyKey, baseUrl: tavilyBase }) : undefined;
+  if (!searchProvider) {
+    console.log('[kero-server] keyword search disabled (missing TAVILY_API_KEY/TAVILY_BASE_URL)');
+  }
   const tools = [
     createReadTool(dataDir),
     createWriteTool(dataDir),
@@ -422,14 +429,14 @@ async function main(): Promise<void> {
     createBashTool(dataDir),
     createQueryTool(bus),
     createScheduleTool(tasks),
-    createSearchTool(),
+    createSearchTool(searchProvider),
   ];
   const eventChannel: Channel = { name: 'sse', async send() {} };
 
-  const [jevKey, jevBase, jevModel] = [env('JEV_API_KEY'), env('TYPESAFE_BASE_URL'), env('JEV_MODEL')];
+  const [jevKey, jevBase, jevModel] = [env('JEV_API_KEY'), env('JEV_BASE_URL'), env('JEV_MODEL')];
   const judge = jevKey && jevBase && jevModel ? createJevJudge({ apiKey: jevKey, baseUrl: jevBase, model: jevModel }) : undefined;
   const memory = judge ? new MemorySystem({ bus, judge, filePath: resolve(dataDir, 'MEMORY.md') }) : undefined;
-  if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/TYPESAFE_BASE_URL/JEV_MODEL)');
+  if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/JEV_BASE_URL/JEV_MODEL)');
 
   const clients = new Set<ServerResponse>();
   const emitSse = (event: string, data: unknown) => {
