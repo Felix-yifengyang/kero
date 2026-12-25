@@ -1,5 +1,5 @@
+import type { EventBus } from '@kero/core';
 import type { EventQuery, Tool } from '@kero/shared';
-import type { EventBus } from '../event-bus.ts';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;

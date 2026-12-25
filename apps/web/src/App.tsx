@@ -113,15 +113,21 @@ export function App() {
             },
             onDelta: (ev) => {
               if (!active) return;
-              setStreaming((prev) => (prev && prev.id === ev.streamId ? { ...prev, text: prev.text + ev.delta } : { id: ev.streamId, text: ev.delta }));
+              setStreaming((prev) => {
+                const same = prev && prev.id === ev.streamId;
+                const curText = same ? prev.text : '';
+                if (!curText && !ev.delta.trim()) return same ? prev : null;
+                return same ? { ...prev, text: curText + ev.delta } : { id: ev.streamId, text: ev.delta.trimStart() };
+              });
             },
             onToolStatus: (ev) => {
               if (!active) return;
               setStreaming((prev) => {
                 const base = prev && prev.id === ev.streamId ? prev : { id: ev.streamId, text: '' };
-                if (ev.status === 'start') return { ...base, tool: ev.name };
+                const cleanText = base.text.trim() ? base.text : '';
+                if (ev.status === 'start') return { ...base, text: cleanText, tool: ev.name };
                 const { tool: _, ...rest } = base;
-                return rest;
+                return { ...rest, text: cleanText };
               });
             },
           });
@@ -242,12 +248,12 @@ export function App() {
               </div>
             </div>
           ))}
-          {streaming && (streaming.text || streaming.tool) && (
+          {streaming && (streaming.text.trim() || streaming.tool) && (
             <div className="flex flex-col items-start gap-1">
               {streaming.tool && <div className="px-1 text-[11px] text-zinc-400">调用 {streaming.tool}...</div>}
-              {streaming.text && (
+              {streaming.text.trim() && (
                 <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl border border-zinc-200 bg-white px-3.5 py-2 text-sm leading-relaxed text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
-                  {streaming.text}
+                  {streaming.text.trimStart()}
                 </div>
               )}
             </div>

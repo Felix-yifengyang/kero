@@ -1,5 +1,5 @@
+import type { TaskScheduler, TaskScope } from '@kero/core';
 import type { Tool } from '@kero/shared';
-import type { TaskScheduler, TaskScope } from '../tasks.ts';
 
 function parseRunAt(args: Record<string, unknown>): number {
   const delaySec = args['delaySeconds'];

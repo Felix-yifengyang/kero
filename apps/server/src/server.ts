@@ -3,13 +3,16 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, ContextManager, createQueryTool, createScheduleTool, EventBus, MemorySystem, Pulse, TaskScheduler } from '@kero/core';
+import { Agent, ContextManager, EventBus, MemorySystem, Pulse, TaskScheduler } from '@kero/core';
 import type { Channel, EventQuery, JudgeProvider, KeroEvent, ModelProvider, NewEvent } from '@kero/shared';
 import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
+import { createQueryTool } from './extensions/query.ts';
+import { createScheduleTool } from './extensions/schedule.ts';
 import { createSearchTool } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
+import { createBashTool } from './tools/bash.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
 import { createWriteTool } from './tools/write.ts';
@@ -416,9 +419,10 @@ async function main(): Promise<void> {
     createReadTool(dataDir),
     createWriteTool(dataDir),
     createEditTool(dataDir),
+    createBashTool(dataDir),
     createQueryTool(bus),
-    createSearchTool(),
     createScheduleTool(tasks),
+    createSearchTool(),
   ];
   const eventChannel: Channel = { name: 'sse', async send() {} };
 
@@ -451,6 +455,9 @@ async function main(): Promise<void> {
   });
 
   const beforeToolCall = (call: { name: string; args: Record<string, unknown>; id: string }, tool: { name: string; kind: 'core' | 'extension'; description: string; parameters: Record<string, unknown>; execute: (args: Record<string, unknown>) => Promise<string> }) => {
+    if (call.name === 'bash') {
+      return approvals.request(call, tool);
+    }
     if (call.name === 'write' || call.name === 'edit') {
       const rawPath = call.args['path'];
       if (typeof rawPath === 'string' && protectedFiles.has(resolve(dataDir, rawPath).toLowerCase())) {
