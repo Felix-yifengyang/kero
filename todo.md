@@ -11,7 +11,7 @@
 
 ## 阶段二：收事件接口 + Windows 观察器（代码已完成）
 - [x] `apps/server/src/server.ts`：HTTP 接口（`GET /health`、`POST /events`、`GET /events`），实测通过
-- [x] `apps/desktop`：Windows 观察器（`win32.ts` + `observer.ts` + `index.ts`），变化才记、默认忽略密码管理器、断连短暂缓冲
+- [x] `apps/observer`：Rust Windows 观察器（`win32.rs` + `observer.rs` + `main.rs`），变化才记、默认忽略密码管理器、断连短暂缓冲
 
 ## 阶段三：地基 —— 工具调用循环 + 5 个原子工具（已实测通过）
 - [x] `packages/shared/src/tools.ts` + `contracts.ts`：`Tool` 契约与 `toolCalls` 消息格式
@@ -21,7 +21,7 @@
 ## 启动命令
 - 聊天：`pnpm --filter @kero/server chat`
 - 事件服务：`pnpm --filter @kero/server serve`
-- 观察器：`pnpm --filter @kero/desktop observe`
+- 观察器：`pnpm --filter @kero/observer observe`
 
 ## 下一步可选（往闭环上挂什么）
 - 后台主动思考循环（定时醒来自己判断要不要说话）

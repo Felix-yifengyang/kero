@@ -1,0 +1,10 @@
+{
+  "name": "@kero/observer",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "observe": "cargo run --release",
+    "dev": "cargo run",
+    "build": "cargo build --release"
+  }
+}

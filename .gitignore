@@ -1,6 +1,8 @@
 node_modules/
 dist/
 build/
+target/
+apps/pet/src-tauri/gen/
 *.tsbuildinfo
 
 .env

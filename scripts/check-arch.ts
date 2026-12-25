@@ -15,7 +15,7 @@ const violations: Violation[] = [];
 function walk(dir: string): string[] {
   let files: string[] = [];
   for (const entry of readdirSync(dir)) {
-    if (entry === 'node_modules' || entry === 'dist' || entry.startsWith('.')) continue;
+    if (entry === 'node_modules' || entry === 'dist' || entry === 'target' || entry.startsWith('.')) continue;
     const full = join(dir, entry);
     if (statSync(full).isDirectory()) {
       files = files.concat(walk(full));
@@ -98,22 +98,6 @@ function checkImport(rel: string, file: string, line: number, spec: string): voi
       message: `core 禁止引入第三方包或厂商 SDK（"${spec}"）。请在 @kero/shared 定义接口，由 apps/server 实现并注入。`,
     });
     return;
-  }
-
-  // 规则 C：apps/desktop 内 main 与 renderer 严禁互相引用（包括纯类型）
-  if (rel.startsWith('apps/desktop/src/main/') && isRelative && targetRel.startsWith('apps/desktop/src/renderer/')) {
-    violations.push({
-      file: rel,
-      line,
-      message: `desktop/main 禁止引用 renderer（"${spec}"），公共类型请抽到 @kero/shared。`,
-    });
-  }
-  if (rel.startsWith('apps/desktop/src/renderer/') && isRelative && targetRel.startsWith('apps/desktop/src/main/')) {
-    violations.push({
-      file: rel,
-      line,
-      message: `desktop/renderer 禁止引用 main（"${spec}"），公共类型请抽到 @kero/shared。`,
-    });
   }
 }
 
