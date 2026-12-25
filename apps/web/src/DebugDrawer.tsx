@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { EditableFileName, HealthReport, KeroApi, ProbeResult, TaskItem } from './api.ts';
+import type { EditableFileName, HealthReport, KeroApi, ProbeResult, TaskItem } from '@kero/client';
 
 export type DebugTab = 'health' | 'tasks' | 'files';
 

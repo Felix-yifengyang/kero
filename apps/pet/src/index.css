@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background: transparent;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+@keyframes kero-float {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-5px); }
+}
+
+@keyframes kero-think {
+  0%, 100% { transform: translateY(0px) rotate(-2deg); }
+  50% { transform: translateY(-4px) rotate(2deg); }
+}
+
+@keyframes kero-speak {
+  0%, 100% { transform: scaleY(1) translateY(0px); }
+  50% { transform: scaleY(1.04) translateY(-3px); }
+}
+
+@keyframes kero-alert {
+  0%, 100% { transform: translateX(0px); }
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+
+.kero-idle { animation: kero-float 3.2s ease-in-out infinite; }
+.kero-thinking { animation: kero-think 1.2s ease-in-out infinite; }
+.kero-speaking { animation: kero-speak 0.45s ease-in-out infinite; }
+.kero-approval { animation: kero-alert 0.55s ease-in-out infinite; }
+.kero-offline { opacity: 0.6; filter: grayscale(0.45); }

@@ -1,0 +1,272 @@
+import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval } from '@kero/client';
+import { hideChat, startDrag } from '../bridge/desktop.ts';
+
+type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
+
+const TOKEN_KEY = 'kero_token';
+const PAGE_SIZE = 6;
+const resolveServerUrl = () =>
+  (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const sortItems = (xs: ChatMessageItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
+const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+export function ChatView({ onClose }: { onClose?: () => void }) {
+  const serverUrl = useMemo(resolveServerUrl, []);
+  const [token, setToken] = useState(() => { try { return localStorage.getItem(TOKEN_KEY) ?? ''; } catch { return ''; } });
+  const [tokenDraft, setTokenDraft] = useState(token);
+  const [showToken, setShowToken] = useState(false);
+  const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
+
+  const [items, setItems] = useState<ChatMessageItem[]>([]);
+  const [streaming, setStreaming] = useState<{ id: string; text: string; tool?: string } | null>(null);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [status, setStatus] = useState<ConnStatus>('connecting');
+  const [pulseEnabled, setPulseEnabled] = useState(false);
+  const [pulseBusy, setPulseBusy] = useState(false);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const seenIds = useRef(new Set<string>());
+  const cursorTs = useRef<number | undefined>(undefined);
+  const hasMoreRef = useRef(false);
+  const loadingRef = useRef(false);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const stickBottom = useRef(true);
+  const restoreScroll = useRef<{ h: number; top: number } | null>(null);
+
+  const fail = useCallback((err: unknown) => {
+    if (err instanceof ApiError && err.status === 401) { setStatus('auth'); setShowToken(true); setError('需要 Token'); return; }
+    setError(err instanceof Error ? err.message : String(err));
+  }, []);
+
+  const mergeItems = useCallback((incoming: readonly ChatMessageItem[]) => {
+    for (const item of incoming) seenIds.current.add(item.id);
+    setItems((prev) => sortItems(Array.from(new Map([...incoming, ...prev].map((i) => [i.id, i])).values())));
+  }, []);
+
+  const loadOlder = useCallback(async () => {
+    if (loadingRef.current || !hasMoreRef.current || cursorTs.current === undefined) return;
+    loadingRef.current = true;
+    setLoadingMore(true);
+    try {
+      const page = await api.fetchMessages(PAGE_SIZE, cursorTs.current);
+      if (page.messages.length && listRef.current) restoreScroll.current = { h: listRef.current.scrollHeight, top: listRef.current.scrollTop };
+      if (page.messages.length) mergeItems(page.messages);
+      if (page.nextCursor !== undefined) cursorTs.current = page.nextCursor;
+      hasMoreRef.current = page.hasMore;
+      setHasMore(page.hasMore);
+    } catch (err) {
+      fail(err);
+    } finally {
+      loadingRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [api, fail, mergeItems]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let attempt = 0;
+    const ctrl = new AbortController();
+    seenIds.current = new Set();
+    cursorTs.current = undefined;
+    hasMoreRef.current = false;
+    loadingRef.current = false;
+    stickBottom.current = true;
+    restoreScroll.current = null;
+    setItems([]);
+    setHasMore(false);
+    setStatus('connecting');
+    setError(null);
+
+    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse(), api.fetchApprovals()]).then(([page, enabled, pending]) => {
+      if (!active) return;
+      cursorTs.current = page.nextCursor;
+      hasMoreRef.current = page.hasMore;
+      setHasMore(page.hasMore);
+      setPulseEnabled(enabled);
+      setApprovals([...pending]);
+      mergeItems(page.messages);
+    }).catch((err) => { if (active) fail(err); });
+
+    (async () => {
+      while (active) {
+        try {
+          await api.consumeStream(ctrl.signal, {
+            onOpen: () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
+            onMessage: (m) => {
+              if (!active) return;
+              if (m.role !== 'user') setStreaming(null);
+              if (!seenIds.current.has(m.id)) mergeItems([m]);
+            },
+            onApproval: (ev) => {
+              if (!active) return;
+              setApprovals((prev) => ev.state === 'requested'
+                ? (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item])
+                : prev.filter((x) => x.id !== ev.id));
+            },
+            onDelta: (ev) => {
+              if (!active) return;
+              setStreaming((prev) => {
+                const same = prev && prev.id === ev.streamId;
+                const cur = same ? prev.text : '';
+                if (!cur && !ev.delta.trim()) return same ? prev : null;
+                return same ? { ...prev, text: cur + ev.delta } : { id: ev.streamId, text: ev.delta.trimStart() };
+              });
+            },
+            onToolStatus: (ev) => {
+              if (!active) return;
+              setStreaming((prev) => {
+                const base = prev && prev.id === ev.streamId ? prev : { id: ev.streamId, text: '' };
+                const clean = base.text.trim() ? base.text : '';
+                if (ev.status === 'start') return { ...base, text: clean, tool: ev.name };
+                const { tool: _, ...rest } = base;
+                return { ...rest, text: clean };
+              });
+            },
+          });
+        } catch (err) {
+          if (!active || ctrl.signal.aborted) return;
+          if (err instanceof ApiError && err.status === 401) { fail(err); return; }
+          setStatus('offline');
+        }
+        if (!active) return;
+        await new Promise<void>((r) => { timer = window.setTimeout(r, Math.min(1000 * 2 ** attempt++, 10_000)); });
+        if (active) setStatus('connecting');
+      }
+    })();
+
+    return () => { active = false; if (timer) window.clearTimeout(timer); ctrl.abort(); };
+  }, [api, fail, mergeItems]);
+
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (restoreScroll.current) { el.scrollTop = el.scrollHeight - restoreScroll.current.h + restoreScroll.current.top; restoreScroll.current = null; return; }
+    if (stickBottom.current) el.scrollTop = el.scrollHeight;
+  }, [items, streaming]);
+
+  const submitChat = async () => {
+    const text = input.trim();
+    if (!text || sending) return;
+    stickBottom.current = true;
+    setInput('');
+    setSending(true);
+    setError(null);
+    mergeItems([{ id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ts: Date.now(), role: 'user', text }]);
+    try {
+      const reply = await api.sendChat(text, 'pet');
+      if (statusRef.current !== 'online') mergeItems([{ id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ts: Date.now(), role: 'assistant', text: reply }]);
+    } catch (err) {
+      setStreaming(null);
+      fail(err);
+    } finally { setSending(false); }
+  };
+
+  const handleSaveToken = (e: FormEvent) => {
+    e.preventDefault();
+    const next = tokenDraft.trim();
+    try { if (next) localStorage.setItem(TOKEN_KEY, next); else localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
+    setToken(next);
+    setShowToken(false);
+    setError(null);
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submitChat(); }
+  };
+
+  const dot = status === 'online' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-rose-500';
+  return (
+    <div className="flex h-full flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+      <header
+        onPointerDown={(e) => { if (e.button === 0 && (e.target as HTMLElement).closest('button') === null) void startDrag(); }}
+        className="flex shrink-0 cursor-grab items-center justify-between border-b border-zinc-200 px-3 py-2 active:cursor-grabbing dark:border-zinc-800"
+      >
+        <div className="flex items-center gap-1.5">
+          <span className={`h-2 w-2 rounded-full ${dot}`} />
+          <span className="text-xs font-medium">Kero</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={pulseBusy}
+            onClick={() => void (async () => { setPulseBusy(true); try { setPulseEnabled(await api.setPulse(!pulseEnabled)); } catch (e) { fail(e); } finally { setPulseBusy(false); } })()}
+            className={`rounded border px-1.5 py-0.5 text-[11px] disabled:opacity-50 ${pulseEnabled ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-zinc-300 text-zinc-500 dark:border-zinc-700 dark:text-zinc-400'}`}
+          >
+            Pulse {pulseEnabled ? '开' : '关'}
+          </button>
+          <button type="button" onClick={() => { setTokenDraft(token); setShowToken((v) => !v); }} className="rounded border border-zinc-300 px-1.5 py-0.5 text-[11px] text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">Token</button>
+          <button type="button" onClick={() => (onClose ? onClose() : void hideChat())} className="rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800">—</button>
+        </div>
+      </header>
+
+      {showToken && (
+        <form onSubmit={handleSaveToken} className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200 bg-zinc-100/70 px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900/60">
+          <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} placeholder="KERO_TOKEN" autoComplete="off" className="min-w-0 flex-1 rounded border border-zinc-300 bg-white px-2 py-0.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950" />
+          <button type="submit" className="rounded bg-zinc-900 px-2 py-0.5 text-xs text-white dark:bg-zinc-100 dark:text-zinc-900">保存</button>
+        </form>
+      )}
+      {error && <div className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-3 py-1 text-[11px] text-rose-700 dark:text-rose-300">{error}</div>}
+
+      <main ref={listRef} onScroll={(e) => { const el = e.currentTarget; stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (el.scrollTop < 48 && hasMoreRef.current && !loadingRef.current) void loadOlder(); }} className="flex-1 overflow-y-auto px-3 py-3">
+        <div className="flex flex-col gap-2.5">
+          {hasMore && (
+            <div className="flex justify-center">
+              <button type="button" disabled={loadingMore} onClick={() => void loadOlder()} className="rounded px-2 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-200/60 disabled:opacity-50 dark:text-zinc-400">{loadingMore ? '加载中...' : '加载更早'}</button>
+            </div>
+          )}
+          {items.map((item) => (
+            <div key={item.id} className={`flex flex-col gap-0.5 ${item.role === 'user' ? 'items-end' : 'items-start'}`}>
+              <div className="flex items-center gap-1 px-1 text-[10px] text-zinc-400">
+                {item.role === 'pulse' && <span className="rounded bg-amber-500/15 px-1 text-amber-700 dark:text-amber-300">Pulse</span>}
+                <span>{fmtTime(item.ts)}</span>
+              </div>
+              <div className={`max-w-[88%] whitespace-pre-wrap break-words rounded-xl px-2.5 py-1.5 text-xs leading-relaxed ${item.role === 'user' ? 'bg-zinc-900 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-900' : item.role === 'pulse' ? 'border border-amber-500/25 bg-amber-500/5' : 'border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900'}`}>
+                {item.text}
+              </div>
+            </div>
+          ))}
+          {streaming && (streaming.text.trim() || streaming.tool) && (
+            <div className="flex flex-col items-start gap-0.5">
+              {streaming.tool && <div className="px-1 text-[10px] text-zinc-400">调用 {streaming.tool}...</div>}
+              {streaming.text.trim() && (
+                <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-xs leading-relaxed dark:border-zinc-800 dark:bg-zinc-900">
+                  {streaming.text.trimStart()}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </main>
+
+      {approvals.length > 0 && (
+        <div className="shrink-0 border-t border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
+          {approvals.map((a) => (
+            <div key={a.id} className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="min-w-0 flex-1 truncate"><b className="text-amber-800 dark:text-amber-200">{a.tool}</b> {JSON.stringify(a.args)}</span>
+              <div className="flex shrink-0 gap-1">
+                <button type="button" disabled={approvalBusy === a.id} onClick={() => void (async () => { setApprovalBusy(a.id); try { await api.resolveApproval(a.id, true); setApprovals((p) => p.filter((x) => x.id !== a.id)); } catch (e) { fail(e); } finally { setApprovalBusy(null); } })()} className="rounded bg-emerald-600 px-2 py-0.5 text-white disabled:opacity-50">允许</button>
+                <button type="button" disabled={approvalBusy === a.id} onClick={() => void (async () => { setApprovalBusy(a.id); try { await api.resolveApproval(a.id, false); setApprovals((p) => p.filter((x) => x.id !== a.id)); } catch (e) { fail(e); } finally { setApprovalBusy(null); } })()} className="rounded border border-zinc-300 bg-white px-2 py-0.5 text-zinc-700 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300">拒绝</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <footer className="shrink-0 border-t border-zinc-200 px-2.5 py-2 dark:border-zinc-800">
+        <div className="flex items-end gap-1.5">
+          <textarea rows={1} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={onKeyDown} disabled={sending} placeholder="消息" className="max-h-24 min-h-8 flex-1 resize-none rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-zinc-500 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900" />
+          <button type="button" disabled={sending || !input.trim()} onClick={() => void submitChat()} className="h-8 shrink-0 rounded-lg bg-zinc-900 px-3 text-xs text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900">发送</button>
+        </div>
+      </footer>
+    </div>
+  );
+}

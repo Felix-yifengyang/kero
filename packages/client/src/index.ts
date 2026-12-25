@@ -67,9 +67,6 @@ export class ApiError extends Error {
   }
 }
 
-export const resolveServerUrl = () =>
-  (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
-
 const isRole = (v: unknown): v is MessageRole => v === 'user' || v === 'assistant' || v === 'pulse';
 
 export class KeroApi {
@@ -110,10 +107,10 @@ export class KeroApi {
     };
   }
 
-  async sendChat(text: string): Promise<string> {
+  async sendChat(text: string, source = 'web'): Promise<string> {
     const body = await this.request<{ reply?: unknown }>('/chat', {
       method: 'POST',
-      body: JSON.stringify({ text, source: 'web' }),
+      body: JSON.stringify({ text, source }),
       timeoutMs: 120_000,
     });
     if (typeof body.reply !== 'string') throw new Error('响应格式异常');

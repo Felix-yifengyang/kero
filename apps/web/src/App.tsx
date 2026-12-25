@@ -1,6 +1,9 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval, resolveServerUrl } from './api.ts';
+import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval } from '@kero/client';
 import { DebugDrawer, type DebugTab } from './DebugDrawer.tsx';
+
+const resolveServerUrl = () =>
+  (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 
