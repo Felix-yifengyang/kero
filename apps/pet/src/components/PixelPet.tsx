@@ -333,7 +333,7 @@ export function PixelPet({
       )}
 
       <svg
-        viewBox="0 0 16 16"
+        viewBox="-1 0 16 16"
         width={size}
         height={size}
         shapeRendering="crispEdges"
@@ -342,7 +342,7 @@ export function PixelPet({
         }}
       >
         {/* 脚下像素阴影（空中隐藏） */}
-        {!airborne && <rect x="2" y="14" width="11" height="1" fill="#1f3a2e" opacity="0.22" />}
+        {!airborne && <rect x="1" y="14" width="11" height="1" fill="#1f3a2e" opacity="0.22" />}
         {rects.map((r, i) => (
           <rect key={i} x={r.x} y={r.y} width={r.w} height={1} fill={r.fill} />
         ))}
