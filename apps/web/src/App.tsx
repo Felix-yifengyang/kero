@@ -1,5 +1,6 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval, resolveServerUrl } from './api.ts';
+import { DebugDrawer, type DebugTab } from './DebugDrawer.tsx';
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 
@@ -13,6 +14,7 @@ export function App() {
   const [token, setToken] = useState(() => { try { return localStorage.getItem(TOKEN_KEY) ?? ''; } catch { return ''; } });
   const [tokenDraft, setTokenDraft] = useState(token);
   const [showToken, setShowToken] = useState(false);
+  const [panel, setPanel] = useState<DebugTab | null>(null);
   const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
 
   const [items, setItems] = useState<ChatMessageItem[]>([]);
@@ -210,7 +212,21 @@ export function App() {
           <span className={`h-2 w-2 rounded-full ${dot}`} />
           <span className="text-sm font-medium tracking-tight">Kero</span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          {([['health', '状态'], ['tasks', '任务'], ['files', '文件']] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setPanel((p) => (p === id ? null : id))}
+              className={`rounded-md border px-2 py-1 text-xs transition ${
+                panel === id
+                  ? 'border-zinc-400 bg-zinc-200/70 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100'
+                  : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
           <button type="button" disabled={pulseBusy} onClick={() => void handleTogglePulse()} className={`rounded-md border px-2.5 py-1 text-xs transition disabled:opacity-50 ${pulseEnabled ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'}`}>
             Pulse {pulseEnabled ? '开' : '关'}
           </button>
@@ -227,6 +243,7 @@ export function App() {
         </form>
       )}
       {error && <div className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-700 dark:text-rose-300">{error}</div>}
+      {panel && <DebugDrawer api={api} tab={panel} onClose={() => setPanel(null)} onError={fail} />}
 
       <main ref={listRef} onScroll={(e) => { const el = e.currentTarget; stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (el.scrollTop < 60 && hasMoreRef.current && !loadingRef.current) void loadOlder(); }} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto flex max-w-2xl flex-col gap-3">

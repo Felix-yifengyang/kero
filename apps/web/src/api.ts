@@ -45,6 +45,20 @@ export interface StreamHandlers {
   readonly onToolStatus?: (event: StreamToolStatus) => void;
 }
 
+export type EditableFileName = 'MEMORY.md' | 'SOUL.md' | 'RULES.md';
+export interface ProbeResult { readonly ok: boolean; readonly ms?: number; readonly name?: string; readonly enabled?: boolean; readonly error?: string }
+export interface HealthReport { readonly ok: boolean; readonly db: ProbeResult; readonly llm: ProbeResult; readonly judge: ProbeResult; readonly search: ProbeResult }
+export interface TaskItem {
+  readonly id: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly runAt: number;
+  readonly intervalMs?: number;
+  readonly scope: 'main' | 'isolated';
+  readonly status: 'pending' | 'done' | 'failed' | 'cancelled';
+  readonly error?: string;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -123,6 +137,22 @@ export class KeroApi {
       timeoutMs: 5_000,
     });
   };
+
+  async fetchHealth(fresh = false): Promise<HealthReport> {
+    const res = await fetch(`${this.baseUrl}/health${fresh ? '?fresh=1' : ''}`, { signal: AbortSignal.timeout(10_000) });
+    const body = (await res.json().catch(() => null)) as (Partial<HealthReport> & { error?: unknown }) | null;
+    if ((res.ok || res.status === 503) && body?.db && body.llm && body.judge && body.search) return body as HealthReport;
+    throw new ApiError(res.status, typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`);
+  }
+
+  fetchTasks = async (): Promise<readonly TaskItem[]> => {
+    const body = await this.request<{ tasks?: unknown }>('/tasks', { timeoutMs: 5_000 });
+    return Array.isArray(body.tasks) ? (body.tasks as TaskItem[]) : [];
+  };
+
+  cancelTask = async (id: string) => { await this.request(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', timeoutMs: 5_000 }); };
+  fetchFile = async (name: EditableFileName) => { const b = await this.request<{ content?: unknown }>(`/files/${encodeURIComponent(name)}`, { timeoutMs: 5_000 }); return typeof b.content === 'string' ? b.content : ''; };
+  saveFile = async (name: EditableFileName, content: string) => { await this.request(`/files/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ content }) }); };
 
   async consumeStream(signal: AbortSignal, handlers: StreamHandlers): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });

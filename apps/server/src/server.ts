@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
@@ -9,7 +10,7 @@ import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
 import { createQueryTool } from './extensions/query.ts';
 import { createScheduleTool } from './extensions/schedule.ts';
-import { createSearchTool } from './extensions/search.ts';
+import { createSearchTool, type SearchProvider } from './extensions/search.ts';
 import { createJevJudge } from './jev.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createTavilySearch } from './tavily.ts';
@@ -23,6 +24,7 @@ const MAX_BODY_BYTES = 64 * 1024;
 const HEALTH_CACHE_MS = 30_000;
 const HEALTH_TIMEOUT_MS = 5_000;
 const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse', '/approvals', '/tasks']);
+const EDITABLE_FILES = new Set(['MEMORY.md', 'SOUL.md', 'RULES.md']);
 
 class HttpError extends Error {
   readonly status: number;
@@ -136,7 +138,7 @@ function applyCors(req: IncomingMessage, res: ServerResponse, allowList: readonl
   if (!allowed) return;
   res.setHeader('Access-Control-Allow-Origin', allowList.includes('*') ? '*' : origin);
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
@@ -209,6 +211,7 @@ interface HealthReport {
   readonly db: ProbeResult;
   readonly llm: ProbeResult;
   readonly judge: ProbeResult;
+  readonly search: ProbeResult;
 }
 
 async function runProbe(fn: () => Promise<unknown>, name?: string): Promise<ProbeResult> {
@@ -238,6 +241,7 @@ function createHealthChecker(
   sql: ReturnType<typeof postgres>,
   model: ModelProvider,
   judge: JudgeProvider | undefined,
+  search: SearchProvider | undefined,
 ): (fresh: boolean) => Promise<HealthReport> {
   let cached: { at: number; report: HealthReport } | null = null;
   let inflight: Promise<HealthReport> | null = null;
@@ -249,7 +253,7 @@ function createHealthChecker(
     if (inflight) return inflight;
 
     inflight = (async () => {
-      const [db, llm, judgeRes] = await Promise.all([
+      const [db, llm, judgeRes, searchRes] = await Promise.all([
         runProbe(() => sql`SELECT 1`),
         runProbe(() => model.chat([{ role: 'user', content: 'ping' }], { maxTokens: 1 }), model.name),
         judge
@@ -258,9 +262,12 @@ function createHealthChecker(
               judge.name,
             )
           : Promise.resolve<ProbeResult>({ ok: false, enabled: false }),
+        search
+          ? runProbe(() => search.search('ping', 1), search.name)
+          : Promise.resolve<ProbeResult>({ ok: false, enabled: false }),
       ]);
-      const ok = db.ok && llm.ok && (judge ? judgeRes.ok : true);
-      const report: HealthReport = { ok, db, llm, judge: judgeRes };
+      const ok = db.ok && llm.ok && (judge ? judgeRes.ok : true) && (search ? searchRes.ok : true);
+      const report: HealthReport = { ok, db, llm, judge: judgeRes, search: searchRes };
       cached = { at: Date.now(), report };
       return report;
     })().finally(() => {
@@ -280,6 +287,7 @@ interface ServerDeps {
   readonly emitSse: (event: string, data: unknown) => void;
   readonly token: string | undefined;
   readonly corsOrigins: readonly string[];
+  readonly dataDir: string;
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
   readonly getPulse: () => boolean;
   readonly setPulse: (enabled: boolean) => void;
@@ -296,8 +304,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
   }
   const approvalMatch = /^\/approvals\/([^/]+)$/.exec(url.pathname);
   const taskCancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(url.pathname);
-  if (!KNOWN_PATHS.has(url.pathname) && !approvalMatch && !taskCancelMatch) return sendJson(res, 404, { error: 'Not Found' });
+  const fileMatch = /^\/files\/([^/]+)$/.exec(url.pathname);
+  if (!KNOWN_PATHS.has(url.pathname) && !approvalMatch && !taskCancelMatch && !fileMatch) return sendJson(res, 404, { error: 'Not Found' });
   if (!checkAuth(req, d.token)) return sendJson(res, 401, { error: 'Unauthorized' });
+
+  if (fileMatch) {
+    const name = decodeURIComponent(fileMatch[1]!);
+    if (!EDITABLE_FILES.has(name)) return sendJson(res, 404, { error: 'File Not Found' });
+    const target = resolve(d.dataDir, name);
+    if (method === 'GET') {
+      let content = '';
+      try {
+        content = await readFile(target, 'utf8');
+      } catch (err: unknown) {
+        if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+      }
+      return sendJson(res, 200, { name, content });
+    }
+    if (method === 'PUT') {
+      const content = (await readObject(req))['content'];
+      if (typeof content !== 'string') throw new HttpError(400, 'content 必须是字符串');
+      await mkdir(d.dataDir, { recursive: true });
+      await writeFile(target, content, 'utf8');
+      return sendJson(res, 200, { ok: true, name });
+    }
+    return sendJson(res, 405, { error: 'Method Not Allowed' });
+  }
 
   if (url.pathname === '/tasks') {
     if (method === 'GET') return sendJson(res, 200, { tasks: d.tasks.list() });
@@ -499,7 +531,8 @@ async function main(): Promise<void> {
     emitSse,
     token: env('KERO_TOKEN'),
     corsOrigins,
-    checkHealth: createHealthChecker(sql, model, judge),
+    dataDir,
+    checkHealth: createHealthChecker(sql, model, judge, searchProvider),
     getPulse: () => pulseEnabled,
     setPulse: (on) => { pulseEnabled = on; if (on) pulse.start(); else pulse.stop(); },
   };
