@@ -510,7 +510,7 @@ async function main(): Promise<void> {
   const agent = new Agent({ bus, model, channel: eventChannel, tools, context, beforeToolCall, ...(memory ? { memory } : {}) });
   agentRef = agent;
   await tasks.start();
-  const pulse = new Pulse({ bus, model, channel: eventChannel, tools });
+  const pulse = new Pulse({ bus, model, channel: eventChannel, ...(judge ? { judge } : {}) });
 
   const broadcast = (event: KeroEvent) => {
     const msg = toPublicMessage(event);

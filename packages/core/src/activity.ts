@@ -22,6 +22,18 @@ export interface ActivitySummary {
 
 const MAX_TOP_WINDOWS = 5;
 const MAX_OTHER_EVENTS = 20;
+const MAX_EVENT_DATA_CHARS = 200;
+
+function compactData(data: unknown): unknown {
+  if (data === undefined || data === null) return data;
+  try {
+    const raw = JSON.stringify(data);
+    if (typeof raw !== 'string') return data;
+    return raw.length > MAX_EVENT_DATA_CHARS ? `${raw.slice(0, MAX_EVENT_DATA_CHARS)}...` : data;
+  } catch {
+    return '[unserializable]';
+  }
+}
 
 function readWindow(event: KeroEvent): { app: string; title: string } | undefined {
   if (typeof event.data !== 'object' || event.data === null) return undefined;
@@ -74,7 +86,7 @@ export function summarizeActivity(events: readonly KeroEvent[], now: number): Ac
     otherEvents.push({
       time: new Date(event.ts).toLocaleString('zh-CN', { hour12: false }),
       type: event.type,
-      data: event.data,
+      data: compactData(event.data),
     });
   }
 

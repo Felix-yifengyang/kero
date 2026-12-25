@@ -1,4 +1,4 @@
-import type { Channel, ChatMessage, KeroEvent, ModelProvider, Tool } from '@kero/shared';
+import type { Channel, ChatMessage, JudgeProvider, KeroEvent, ModelProvider, Tool } from '@kero/shared';
 import { summarizeActivity, type EventSummarizer } from './activity.ts';
 import type { EventBus } from './event-bus.ts';
 import { ToolRunner } from './utils/tool-loop.ts';
@@ -7,6 +7,7 @@ export interface PulseOptions {
   readonly bus: EventBus;
   readonly model: ModelProvider;
   readonly channel: Channel;
+  readonly judge?: JudgeProvider;
   readonly tools?: readonly Tool[];
   readonly summarize?: EventSummarizer;
   readonly intervalMs?: number;
@@ -16,7 +17,8 @@ export interface PulseOptions {
 }
 
 const PULSE_RAN = 'pulse.ran';
-const SELF_PREFIXES = ['pulse.', 'agent.', 'tool.'];
+const SELF_PREFIXES = ['pulse.', 'agent.', 'tool.', 'memory.', 'task.', 'approval.'];
+const SPEAK_THRESHOLD = 0.65;
 const DEFAULT_PROMPT = [
   '你是 Kero。现在是你主动检查用户最近活动的时间。',
   '只有确有值得简短提一句的内容时，直接输出那一句话（中文，口语，简短）。',
@@ -34,6 +36,7 @@ function readPulseData(event: KeroEvent): { spoke: boolean; cursorTs: number } |
 export class Pulse {
   private readonly bus: EventBus;
   private readonly channel: Channel;
+  private readonly judge: JudgeProvider | undefined;
   private readonly summarize: EventSummarizer;
   private readonly intervalMs: number;
   private readonly cooldownMs: number;
@@ -46,6 +49,7 @@ export class Pulse {
   constructor(options: PulseOptions) {
     this.bus = options.bus;
     this.channel = options.channel;
+    this.judge = options.judge;
     this.summarize = options.summarize ?? summarizeActivity;
     this.intervalMs = options.intervalMs ?? 10 * 60_000;
     this.cooldownMs = options.cooldownMs ?? 10 * 60_000;
@@ -90,15 +94,55 @@ export class Pulse {
 
       const since = lastCursorTs !== undefined ? lastCursorTs + 1 : (this.startedAt ?? now);
       const candidates = await this.bus.query({ since, order: 'asc' });
-      const fresh = candidates.filter((e) => !SELF_PREFIXES.some((p) => e.type.startsWith(p)));
+      const fresh = candidates.filter(
+        (e) => e.type !== 'user.said' && !SELF_PREFIXES.some((p) => e.type.startsWith(p)),
+      );
       if (fresh.length === 0) return false;
 
       const cursorTs = fresh[fresh.length - 1]!.ts;
+      const summary = this.summarize(fresh, now);
+      const timeText = new Date(now).toLocaleString('zh-CN', { hour12: false });
+
+      if (this.judge) {
+        let speakAns;
+        try {
+          const answers = await this.judge.judge(
+            { time: timeText, summary },
+            {
+              speak: {
+                type: 'noul',
+                instructions:
+                  '根据用户这段桌面活动统计，此刻是否确有必要简短提醒或搭一句？（常规切屏、正常工作、无异常变化一律算否）',
+              },
+            },
+          );
+          speakAns = answers['speak'];
+        } catch (err: unknown) {
+          console.error('[pulse] judge error:', err instanceof Error ? err.message : String(err));
+          return false;
+        }
+        if (speakAns?.type !== 'noul' || speakAns.noul < SPEAK_THRESHOLD) {
+          await this.bus.emit({
+            type: PULSE_RAN,
+            source: 'kero-pulse',
+            ts: now,
+            data: {
+              spoke: false,
+              cursorTs,
+              checked: fresh.length,
+              gated: true,
+              ...(speakAns?.type === 'noul' ? { noul: speakAns.noul } : {}),
+            },
+          });
+          return false;
+        }
+      }
+
       const messages: ChatMessage[] = [
         { role: 'system', content: this.systemPrompt },
         {
           role: 'user',
-          content: `当前时间：${new Date(now).toLocaleString('zh-CN', { hour12: false })}\n本段活动统计：\n${JSON.stringify(this.summarize(fresh, now))}`,
+          content: `当前时间：${timeText}\n本段活动统计：\n${JSON.stringify(summary)}`,
         },
       ];
 
