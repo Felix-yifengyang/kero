@@ -35,6 +35,7 @@ const MAX_OTHER_EVENTS = 20;
 const MAX_EVENT_DATA_CHARS = 200;
 const SPEAK_THRESHOLD = 0.65;
 const PET_PULSE_SOURCE = 'kero-pulse';
+const PET_IGNORED_PREFIXES = ['pulse.', 'agent.', 'tool.', 'memory.', 'task.', 'approval.', 'info.'];
 const DEFAULT_PROMPT = [
   '你是 Kero。现在是你主动检查用户最近活动的时间。',
   '只有确有值得简短提一句的内容时，直接输出那一句话（中文，口语，简短）。',
@@ -150,6 +151,8 @@ export function createPetPulse(options: PetPulseOptions): Pulse {
   return new Pulse({
     bus: options.bus,
     source: PET_PULSE_SOURCE,
+    filter: (event) =>
+      event.type !== 'user.said' && !PET_IGNORED_PREFIXES.some((prefix) => event.type.startsWith(prefix)),
     ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
     ...(options.cooldownMs !== undefined ? { cooldownMs: options.cooldownMs } : {}),
     onBatch: async ({ events, now, latestEventId }) => {

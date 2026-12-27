@@ -11,6 +11,13 @@ import { createDeepSeekModel } from './deepseek.ts';
 import { createQueryTool } from './extensions/query.ts';
 import { createScheduleTool } from './extensions/schedule.ts';
 import { createSearchTool, type SearchProvider } from './extensions/search.ts';
+import {
+  createInfoController,
+  INFO_BRIEFING_SOURCE,
+  INFO_EVENTS,
+  INFO_PULSE_SOURCE,
+  type InfoController,
+} from './info/index.ts';
 import { createJevJudge } from './jev.ts';
 import { createPetPulse } from './pet-pulse.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
@@ -159,7 +166,8 @@ function toPublicMessage(event: KeroEvent): PublicMessage | undefined {
   if (typeof text !== 'string') return undefined;
   if (event.type === 'user.said') return { id: event.id, ts: event.ts, role: 'user', text };
   if (event.type === 'agent.replied') {
-    return { id: event.id, ts: event.ts, role: event.source === 'kero-pulse' ? 'pulse' : 'assistant', text };
+    const isPulse = event.source === 'kero-pulse' || event.source === INFO_PULSE_SOURCE;
+    return { id: event.id, ts: event.ts, role: isPulse ? 'pulse' : 'assistant', text };
   }
   return undefined;
 }
@@ -292,6 +300,7 @@ interface ServerDeps {
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
   readonly getPulse: () => boolean;
   readonly setPulse: (enabled: boolean) => void;
+  readonly info: InfoController;
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse, d: ServerDeps): Promise<void> {
@@ -306,8 +315,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
   const approvalMatch = /^\/approvals\/([^/]+)$/.exec(url.pathname);
   const taskCancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(url.pathname);
   const fileMatch = /^\/files\/([^/]+)$/.exec(url.pathname);
-  if (!KNOWN_PATHS.has(url.pathname) && !approvalMatch && !taskCancelMatch && !fileMatch) return sendJson(res, 404, { error: 'Not Found' });
+  if (!KNOWN_PATHS.has(url.pathname) && !d.info.matches(url.pathname) && !approvalMatch && !taskCancelMatch && !fileMatch) {
+    return sendJson(res, 404, { error: 'Not Found' });
+  }
   if (!checkAuth(req, d.token)) return sendJson(res, 401, { error: 'Unauthorized' });
+
+  if (await d.info.handleRequest(req, res, url, method, { readObject, sendJson })) return;
 
   if (fileMatch) {
     const name = decodeURIComponent(fileMatch[1]!);
@@ -518,6 +531,15 @@ async function main(): Promise<void> {
     ...(judge ? { judge } : {}),
     ...(memory ? { memory } : {}),
   });
+  const info = createInfoController({
+    bus,
+    model,
+    channel: eventChannel,
+    dataDir,
+    memoryFilePath: resolve(dataDir, 'MEMORY.md'),
+    ...(judge ? { judge } : {}),
+    ...(memory ? { memory } : {}),
+  });
 
   const broadcast = (event: KeroEvent) => {
     const msg = toPublicMessage(event);
@@ -526,6 +548,11 @@ async function main(): Promise<void> {
     for (const c of clients) c.write(frame);
   };
   bus.on('agent.replied', broadcast);
+  bus.on(INFO_EVENTS.briefing, (event) => {
+    if (event.source === INFO_BRIEFING_SOURCE || event.source === INFO_PULSE_SOURCE) {
+      emitSse('briefing', event.data);
+    }
+  });
   const pingTimer = setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000);
 
   let pulseEnabled = false;
@@ -542,6 +569,7 @@ async function main(): Promise<void> {
     checkHealth: createHealthChecker(sql, model, judge, searchProvider),
     getPulse: () => pulseEnabled,
     setPulse: (on) => { pulseEnabled = on; if (on) pulse.start(); else pulse.stop(); },
+    info,
   };
 
   const server = createServer((req, res) => {
@@ -563,6 +591,7 @@ async function main(): Promise<void> {
     approvals.clear();
     tasks.stop();
     pulse.stop();
+    info.stop();
     for (const c of clients) c.end();
     clients.clear();
     server.close(() => void sql.end({ timeout: 3 }).finally(() => process.exit(0)));
