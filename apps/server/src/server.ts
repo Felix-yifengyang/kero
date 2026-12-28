@@ -25,7 +25,7 @@ const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
 const HEALTH_CACHE_MS = 30_000;
 const HEALTH_TIMEOUT_MS = 5_000;
-const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse', '/approvals', '/tasks']);
+const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse', '/pulse/trigger', '/approvals', '/tasks']);
 const EDITABLE_FILES = new Set(['MEMORY.md', 'SOUL.md', 'RULES.md']);
 
 class HttpError extends Error {
@@ -295,6 +295,7 @@ interface ServerDeps {
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
   readonly getPulse: () => boolean;
   readonly setPulse: (enabled: boolean) => void;
+  readonly triggerPulse: () => Promise<boolean>;
   readonly modules: readonly ServerModule[];
 }
 
@@ -412,6 +413,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
     }
     return sendJson(res, 405, { error: 'Method Not Allowed' });
   }
+  if (url.pathname === '/pulse/trigger') {
+    if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
+    return sendJson(res, 200, { ok: true, acted: await d.triggerPulse() });
+  }
 
   if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' });
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
@@ -526,6 +531,7 @@ async function main(): Promise<void> {
     ...(judge ? { judge } : {}),
     ...(memory ? { memory } : {}),
   });
+  pulse.start();
   const githubToken = env('GITHUB_TOKEN');
   const modules: ServerModule[] = [
     createInfoController({
@@ -562,7 +568,12 @@ async function main(): Promise<void> {
     docs,
     checkHealth: createHealthChecker(sql, model, judge, searchProvider),
     getPulse: () => pulse.isEnabled,
-    setPulse: (on) => { if (on) pulse.start(); else pulse.stop(); },
+    setPulse: (on) => {
+      if (on) pulse.start();
+      else pulse.stop();
+      emitSse('pulse', { enabled: pulse.isEnabled });
+    },
+    triggerPulse: () => pulse.runOnce(),
     modules,
   };
 

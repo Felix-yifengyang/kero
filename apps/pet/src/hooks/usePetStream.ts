@@ -1,69 +1,81 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, type KeroApi } from '@kero/client';
 
-export interface BubbleState {
+export interface PetLetter {
+  readonly id: string;
+  readonly ts: number;
   readonly text: string;
-  readonly streaming: boolean;
-  readonly tool?: string;
+  readonly kind: 'reply' | 'pulse' | 'error';
 }
-
-const BUBBLE_TTL_MS = 8_000;
 
 interface UsePetStreamOptions {
   api: KeroApi;
-  pauseAutoHide: boolean;
 }
 
-/** 订阅服务端 SSE 流，管理气泡文本、工具状态、审批计数与发送消息。 */
-export function usePetStream({ api, pauseAutoHide }: UsePetStreamOptions) {
+/** 订阅服务端 SSE 流，管理未读来信队列、思考/工具状态、审批计数与寄信。 */
+export function usePetStream({ api }: UsePetStreamOptions) {
   const [online, setOnline] = useState(false);
+  const [pulseEnabled, setPulseEnabled] = useState(false);
   const [thinking, setThinking] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
   const [sending, setSending] = useState(false);
+  const [activeTool, setActiveTool] = useState<string | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
-  const [bubble, setBubble] = useState<BubbleState | null>(null);
+  const [unread, setUnread] = useState<readonly PetLetter[]>([]);
 
-  const bubbleTimerRef = useRef<number | undefined>(undefined);
-  const bubbleVisible = Boolean(bubble && (bubble.text.trim() || bubble.tool));
+  const seenIdsRef = useRef(new Set<string>());
+  const onlineRef = useRef(false);
+  const sseReceivedRef = useRef(false);
 
-  const dismissBubble = useCallback(() => {
-    setBubble(null);
+  const pushLetter = useCallback((letter: PetLetter) => {
+    if (seenIdsRef.current.has(letter.id)) return;
+    seenIdsRef.current.add(letter.id);
+    setUnread((prev) => [...prev, letter]);
   }, []);
 
-  const sendMessage = useCallback(async (text: string) => {
-    if (!text || sending) return;
-    setSending(true);
-    setThinking(true);
-    setBubble({ text: '', streaming: true });
-    try {
-      await api.sendChat(text, 'pet');
-    } catch (err) {
-      setThinking(false);
-      setSpeaking(false);
-      const msg =
-        err instanceof ApiError && err.status === 401
-          ? '需要配置 Token'
-          : err instanceof Error
-            ? err.message
-            : '发送失败';
-      setBubble({ text: msg, streaming: false });
-    } finally {
-      setSending(false);
-    }
-  }, [api, sending]);
+  const markRead = useCallback((id: string) => {
+    setUnread((prev) => prev.filter((item) => item.id !== id));
+  }, []);
 
-  // 气泡自动消失（流式输出中或 pauseAutoHide 为 true 时暂停倒计时）
-  useEffect(() => {
-    if (bubbleTimerRef.current) {
-      window.clearTimeout(bubbleTimerRef.current);
-      bubbleTimerRef.current = undefined;
-    }
-    if (!bubble || bubble.streaming || pauseAutoHide) return;
-    bubbleTimerRef.current = window.setTimeout(() => setBubble(null), BUBBLE_TTL_MS);
-    return () => {
-      if (bubbleTimerRef.current) window.clearTimeout(bubbleTimerRef.current);
-    };
-  }, [bubble, pauseAutoHide]);
+  const sendLetter = useCallback(
+    async (text: string): Promise<boolean> => {
+      if (!text || sending) return false;
+      setSending(true);
+      setThinking(true);
+      setActiveTool(null);
+      sseReceivedRef.current = false;
+      try {
+        const reply = await api.sendChat(text, 'pet');
+        if (!onlineRef.current && !sseReceivedRef.current && reply.trim()) {
+          pushLetter({
+            id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            ts: Date.now(),
+            text: reply,
+            kind: 'reply',
+          });
+        }
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof ApiError && err.status === 401
+            ? '需要配置 Token（可先打开信箱设置）'
+            : err instanceof Error
+              ? err.message
+              : '寄信失败';
+        pushLetter({
+          id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: Date.now(),
+          text: msg,
+          kind: 'error',
+        });
+        return false;
+      } finally {
+        setSending(false);
+        setThinking(false);
+        setActiveTool(null);
+      }
+    },
+    [api, pushLetter, sending],
+  );
 
   // SSE 断线重连循环
   useEffect(() => {
@@ -72,58 +84,70 @@ export function usePetStream({ api, pauseAutoHide }: UsePetStreamOptions) {
     let attempt = 0;
     const ctrl = new AbortController();
 
-    api.fetchApprovals()
-      .then((list) => { if (active) setPendingCount(list.length); })
+    api
+      .fetchApprovals()
+      .then((list) => {
+        if (active) setPendingCount(list.length);
+      })
       .catch(() => {});
 
     (async () => {
       while (active) {
         try {
           await api.consumeStream(ctrl.signal, {
-            onOpen: () => { if (active) { attempt = 0; setOnline(true); } },
+            onOpen: () => {
+              if (!active) return;
+              attempt = 0;
+              onlineRef.current = true;
+              setOnline(true);
+              void api.getPulse().then((on) => { if (active) setPulseEnabled(on); }).catch(() => {});
+            },
             onMessage: (m) => {
               if (!active || m.role === 'user') return;
+              sseReceivedRef.current = true;
               setThinking(false);
-              setSpeaking(false);
-              setBubble({ text: m.text, streaming: false });
+              setActiveTool(null);
+              pushLetter({
+                id: m.id,
+                ts: m.ts,
+                text: m.text,
+                kind: m.role === 'pulse' ? 'pulse' : 'reply',
+              });
             },
             onApproval: (ev) => {
               if (!active) return;
               setPendingCount((n) => (ev.state === 'requested' ? n + 1 : Math.max(0, n - 1)));
             },
-            onDelta: (ev) => {
+            onDelta: () => {
               if (!active) return;
-              setThinking(false);
-              setSpeaking(true);
-              setBubble((prev) => {
-                const cur = prev?.streaming ? prev.text : '';
-                if (!cur && !ev.delta.trim()) return prev;
-                return { text: cur + ev.delta, streaming: true };
-              });
+              setThinking(true);
             },
             onToolStatus: (ev) => {
               if (!active) return;
               if (ev.status === 'start') {
                 setThinking(true);
-                setBubble((prev) => {
-                  const keep = prev?.streaming && prev.text.trim() ? prev.text : '';
-                  return { text: keep, streaming: true, tool: ev.name };
-                });
+                setActiveTool(ev.name);
               } else {
-                setThinking(false);
-                setBubble((prev) => {
-                  if (!prev) return prev;
-                  const { tool: _, ...rest } = prev;
-                  return rest;
-                });
+                setActiveTool(null);
               }
+            },
+            onEvent: (name, data) => {
+              if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
+              const enabled = (data as { enabled?: unknown }).enabled;
+              if (typeof enabled === 'boolean') setPulseEnabled(enabled);
             },
           });
         } catch (err) {
           if (!active || ctrl.signal.aborted) return;
+          onlineRef.current = false;
           setOnline(false);
           if (err instanceof ApiError && err.status === 401) {
-            setBubble({ text: '需要配置 Token', streaming: false });
+            pushLetter({
+              id: `auth-${Date.now()}`,
+              ts: Date.now(),
+              text: '需要配置 Token（可先打开信箱设置）',
+              kind: 'error',
+            });
             return;
           }
         }
@@ -136,20 +160,21 @@ export function usePetStream({ api, pauseAutoHide }: UsePetStreamOptions) {
 
     return () => {
       active = false;
+      onlineRef.current = false;
       if (timer) window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [api]);
+  }, [api, pushLetter]);
 
   return {
     online,
+    pulseEnabled,
     thinking,
-    speaking,
     sending,
+    activeTool,
     pendingCount,
-    bubble,
-    bubbleVisible,
-    dismissBubble,
-    sendMessage,
+    unread,
+    markRead,
+    sendLetter,
   };
 }

@@ -1,4 +1,7 @@
+use kero_observer::observer::{ObserverConfig, WindowObserver};
 use serde::Serialize;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -185,7 +188,7 @@ fn open_pet_menu(app: AppHandle, walking: bool) -> Result<(), String> {
     let toggle_walk = MenuItem::with_id(&app, "pet_toggle_walk", walk_label, true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let open_history =
-        MenuItem::with_id(&app, "pet_open_history", "完整对话历史", true, None::<&str>)
+        MenuItem::with_id(&app, "pet_open_history", "往来信箱", true, None::<&str>)
             .map_err(|e| e.to_string())?;
     let quit = MenuItem::with_id(&app, "pet_quit", "退出", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -213,6 +216,85 @@ fn hide_chat(app: AppHandle) {
     }
 }
 
+struct ObserverHandle {
+    server_url: String,
+    token: Option<String>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl ObserverHandle {
+    fn stop(&self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ObserverState(Mutex<Option<ObserverHandle>>);
+
+#[tauri::command]
+fn set_observer(
+    state: tauri::State<'_, ObserverState>,
+    enabled: bool,
+    server_url: String,
+    token: Option<String>,
+) {
+    let Ok(mut guard) = state.0.lock() else { return };
+    let clean_url = server_url.trim().trim_end_matches('/').to_string();
+    let clean_token = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    if !enabled || clean_url.is_empty() {
+        if let Some(prev) = guard.take() {
+            prev.stop();
+        }
+        return;
+    }
+    if let Some(cur) = guard.as_ref() {
+        if cur.server_url == clean_url && cur.token == clean_token {
+            return;
+        }
+    }
+    if let Some(prev) = guard.take() {
+        prev.stop();
+    }
+
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let thread_stop = Arc::clone(&stop);
+    let thread_url = clean_url.clone();
+    let thread_token = clean_token.clone();
+
+    std::thread::spawn(move || {
+        let mut obs = WindowObserver::new(ObserverConfig {
+            server_url: thread_url,
+            token: thread_token,
+            idle_threshold_sec: 300,
+            ignore_apps: Vec::new(),
+        });
+        let (lock, cvar) = &*thread_stop;
+        loop {
+            if lock.lock().map(|d| *d).unwrap_or(true) {
+                break;
+            }
+            obs.tick();
+            match lock.lock() {
+                Ok(done) if !*done => {
+                    let _ = cvar.wait_timeout(done, Duration::from_secs(3));
+                }
+                _ => break,
+            }
+        }
+    });
+
+    *guard = Some(ObserverHandle {
+        server_url: clean_url,
+        token: clean_token,
+        stop,
+    });
+}
+
 #[tauri::command]
 fn toggle_chat(app: AppHandle) {
     if let Some(chat) = app.get_webview_window("chat") {
@@ -237,12 +319,14 @@ fn toggle_pet(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ObserverState::default())
         .invoke_handler(tauri::generate_handler![
             get_pet_stage,
             place_pet_window,
             move_pet_window,
             focus_pet,
             open_pet_menu,
+            set_observer,
             show_chat,
             hide_chat,
             toggle_chat
@@ -275,7 +359,7 @@ pub fn run() {
             let toggle_pet_item =
                 MenuItem::with_id(app, "toggle_pet", "显示/隐藏桌宠", true, None::<&str>)?;
             let toggle_chat_item =
-                MenuItem::with_id(app, "toggle_chat", "完整对话历史", true, None::<&str>)?;
+                MenuItem::with_id(app, "toggle_chat", "往来信箱", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = MenuBuilder::new(app)
                 .items(&[&toggle_pet_item, &toggle_chat_item, &quit_item])

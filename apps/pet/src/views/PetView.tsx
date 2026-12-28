@@ -1,11 +1,11 @@
 import { type PointerEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { KeroApi } from '@kero/client';
-import { isTauri, openPetMenu, toggleChat } from '../lib/desktop.ts';
-import { ChatView } from './ChatView.tsx';
+import { CLIENT_SETTINGS_KEYS, type ClientSettings, KeroApi, loadClientSettings } from '@kero/client';
+import { isTauri, openPetMenu, setObserver, toggleChat } from '../lib/desktop.ts';
+import { MailboxView } from './MailboxView.tsx';
 import { ActionBar } from '../components/ActionBar.tsx';
+import { LetterCard, type LetterCardMode } from '../components/LetterCard.tsx';
+import { ENVELOPE_W, PixelEnvelope } from '../components/PixelEnvelope.tsx';
 import { type PetAction, PixelPet } from '../components/PixelPet.tsx';
-import { QuickInput } from '../components/QuickInput.tsx';
-import { SpeechBubble } from '../components/SpeechBubble.tsx';
 import { usePetStream } from '../hooks/usePetStream.ts';
 import {
   COMPACT_H,
@@ -16,9 +16,7 @@ import {
   usePetWalker,
 } from '../hooks/usePetWalker.ts';
 
-const TOKEN_KEY = 'kero_token';
-const resolveServerUrl = () =>
-  (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
 
 interface DragOrigin {
   pointerId: number;
@@ -30,13 +28,21 @@ interface DragOrigin {
 }
 
 export function PetView() {
-  const serverUrl = useMemo(resolveServerUrl, []);
-  const token = useMemo(() => {
-    try { return localStorage.getItem(TOKEN_KEY) ?? ''; } catch { return ''; }
-  }, []);
-  const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
+  const [settings, setSettings] = useState<ClientSettings>(() => loadClientSettings(DEFAULT_SERVER_URL));
+  const api = useMemo(() => new KeroApi({ serverUrl: settings.serverUrl, token: settings.token }), [settings]);
 
-  const [inputOpen, setInputOpen] = useState(false);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === CLIENT_SETTINGS_KEYS.serverUrl || e.key === CLIENT_SETTINGS_KEYS.token) {
+        setSettings(loadClientSettings(DEFAULT_SERVER_URL));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  const [card, setCard] = useState<LetterCardMode | null>(null);
+  const [draft, setDraft] = useState('');
   const [hovered, setHovered] = useState(false);
   const [browserChatOpen, setBrowserChatOpen] = useState(false);
   const dragOriginRef = useRef<DragOrigin | null>(null);
@@ -46,11 +52,18 @@ export function PetView() {
     if (leaveTimerRef.current !== undefined) window.clearTimeout(leaveTimerRef.current);
   }, []);
 
-  const stream = usePetStream({ api, pauseAutoHide: hovered || inputOpen });
-  const expanded = stream.bubbleVisible || inputOpen;
+  const stream = usePetStream({ api });
+
+  useEffect(() => {
+    void setObserver(stream.pulseEnabled, settings.serverUrl, settings.token);
+  }, [stream.pulseEnabled, settings.serverUrl, settings.token]);
+
+  useEffect(() => () => { void setObserver(false, ''); }, []);
+
+  const expanded = card !== null;
   const walker = usePetWalker({
     expanded,
-    paused: hovered || inputOpen || stream.thinking || stream.speaking || expanded,
+    paused: hovered || expanded || stream.thinking,
   });
 
   const action: PetAction = walker.airState === 'grab'
@@ -59,13 +72,11 @@ export function PetView() {
       ? 'fall'
       : stream.thinking || stream.sending
         ? 'think'
-        : stream.speaking
-          ? 'talk'
-          : stream.bubble || hovered || inputOpen
-            ? 'idle'
-            : walker.walkEnabled && walker.mode === 'walk'
-              ? 'walk'
-              : 'sit';
+        : hovered || expanded
+          ? 'idle'
+          : walker.walkEnabled && walker.mode === 'walk'
+            ? 'walk'
+            : 'sit';
 
   const onMouseEnter = () => {
     if (leaveTimerRef.current !== undefined) {
@@ -102,7 +113,7 @@ export function PetView() {
       if (Math.hypot(e.clientX - o.clientX, e.clientY - o.clientY) <= 4) return;
       o.dragged = true;
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      setInputOpen(false);
+      setCard(null);
       walker.beginGrab(o.screenX, o.screenY);
     }
     walker.updateGrab(e.screenX, e.screenY);
@@ -136,10 +147,30 @@ export function PetView() {
     else setBrowserChatOpen((v) => !v);
   };
 
+  const openNextLetter = () => {
+    const next = stream.unread[0];
+    if (!next) {
+      setCard(null);
+      return;
+    }
+    stream.markRead(next.id);
+    setCard({ kind: 'read', letter: next });
+  };
+
+  const handleSendLetter = (text: string) => {
+    setDraft('');
+    setCard(null);
+    void stream.sendLetter(text).then((ok) => {
+      if (!ok) setDraft((cur) => cur || text);
+    });
+  };
+
   const winW = expanded ? EXPANDED_W : COMPACT_W;
   const winH = expanded ? EXPANDED_H : COMPACT_H;
   const spriteLeft = Math.max(4, Math.min(winW - PET_BOX - 4, walker.petLocalX - PET_BOX / 2));
-  const showBar = hovered && walker.airState === 'ground' && !inputOpen;
+  const showBar = hovered && walker.airState === 'ground' && card === null;
+  const showEnvelope = stream.unread.length > 0 && card === null && walker.airState === 'ground';
+  const envLeft = Math.max(4, Math.min(winW - ENVELOPE_W - 4, spriteLeft + PET_BOX / 2 - ENVELOPE_W / 2));
 
   const petStageNode = (
     <div
@@ -148,21 +179,48 @@ export function PetView() {
       onMouseLeave={onMouseLeave}
       onContextMenu={onContextMenu}
     >
-      {stream.bubbleVisible && stream.bubble && (
-        <SpeechBubble
-          bubble={stream.bubble}
-          bottom={inputOpen ? 128 : showBar ? 122 : 90}
-          onClose={stream.dismissBubble}
+      {card && (
+        <LetterCard
+          mode={card}
+          draft={draft}
+          onDraftChange={setDraft}
+          sending={stream.sending}
+          moreUnread={stream.unread.length}
+          bottom={86}
+          onSend={handleSendLetter}
+          onReply={() => setCard({ kind: 'compose' })}
+          onNext={openNextLetter}
+          onClose={() => setCard(null)}
         />
+      )}
+
+      {showEnvelope && (
+        <PixelEnvelope
+          left={envLeft}
+          bottom={67}
+          count={stream.unread.length}
+          floating={!showBar}
+          onOpen={openNextLetter}
+        />
+      )}
+
+      {!showBar && !showEnvelope && card === null && stream.activeTool && (
+        <div
+          className="pointer-events-none absolute left-1/2 -translate-x-1/2 rounded-sm border border-[#1f3a2e] bg-[#fffef5] px-1.5 py-0.5 text-[10px] leading-none whitespace-nowrap text-[#1f3a2e]"
+          style={{ bottom: 88 }}
+        >
+          {stream.activeTool}…
+        </div>
       )}
 
       {showBar && (
         <ActionBar
           centerX={spriteLeft + PET_BOX / 2}
           winW={winW}
-          bottom={82}
+          bottom={showEnvelope ? 91 : 82}
+          flat={showEnvelope}
           walkEnabled={walker.walkEnabled}
-          onTalk={() => setInputOpen(true)}
+          onTalk={() => setCard({ kind: 'compose' })}
           onHistory={openHistory}
           onToggleWalk={walker.toggleWalk}
         />
@@ -176,7 +234,7 @@ export function PetView() {
         className={`absolute flex items-end justify-center ${
           walker.airState === 'grab' ? 'cursor-grabbing' : 'cursor-grab'
         }`}
-        style={{ left: spriteLeft, bottom: inputOpen ? 42 : 4, width: PET_BOX, height: PET_BOX }}
+        style={{ left: spriteLeft, bottom: 4, width: PET_BOX, height: PET_BOX }}
       >
         <PixelPet
           action={action}
@@ -187,14 +245,6 @@ export function PetView() {
           onApprovalClick={openHistory}
         />
       </div>
-
-      {inputOpen && (
-        <QuickInput
-          disabled={stream.sending}
-          onSubmit={(text) => void stream.sendMessage(text)}
-          onClose={() => setInputOpen(false)}
-        />
-      )}
     </div>
   );
 
@@ -204,7 +254,7 @@ export function PetView() {
     <div className="relative h-full w-full overflow-hidden bg-zinc-200/80 dark:bg-zinc-900">
       {browserChatOpen && (
         <div className="absolute right-4 bottom-32 h-[480px] w-[360px] overflow-hidden rounded-2xl border border-zinc-300 shadow-xl dark:border-zinc-700">
-          <ChatView onClose={() => setBrowserChatOpen(false)} />
+          <MailboxView onClose={() => setBrowserChatOpen(false)} />
         </div>
       )}
       <div

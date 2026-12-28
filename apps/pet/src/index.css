@@ -25,3 +25,27 @@
 .pixel-scroll::-webkit-scrollbar-thumb {
   background: rgba(31, 58, 46, 0.35);
 }
+
+.pixel-paper {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 21px,
+    rgba(31, 58, 46, 0.1) 21px,
+    rgba(31, 58, 46, 0.1) 22px
+  );
+}
+
+@keyframes pixel-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.pixel-float {
+  animation: pixel-float 1.8s steps(2, end) infinite;
+}

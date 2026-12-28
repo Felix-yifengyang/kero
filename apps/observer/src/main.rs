@@ -1,7 +1,4 @@
-mod observer;
-mod win32;
-
-use observer::{ObserverConfig, WindowObserver};
+use kero_observer::observer::{ObserverConfig, WindowObserver};
 use std::env;
 use std::fs;
 use std::thread;

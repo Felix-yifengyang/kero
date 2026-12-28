@@ -1,13 +1,12 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, KeroApi } from '@kero/client';
+import { ApiError, type ClientSettings, KeroApi, loadClientSettings, saveClientSettings } from '@kero/client';
 import {
   createInfoApi, isInfoBriefing, type InfoBriefingEntry, type InfoBriefingItem,
   type InfoInteractionAction, type InfoProfileData, type InfoProfileSaveInput, type InfoSourceConfig,
 } from './api.ts';
 import { Drawer, type DrawerTab } from './Drawer.tsx';
 
-const SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
-const TOKEN_KEY = 'kero_token';
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
 const BTN = 'rounded-md border border-zinc-300 px-2.5 py-1 text-xs text-zinc-600 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900';
 
 const safeUrl = (raw?: string) => {
@@ -18,11 +17,9 @@ const fmtDate = (ts: number) => { const d = new Date(ts); return `${String(d.get
 const sortDesc = (xs: readonly InfoBriefingItem[]) => [...new Map(xs.map((b) => [b.id, b])).values()].sort((a, b) => b.generatedAt - a.generatedAt);
 
 export function App() {
-  const [token, setToken] = useState(() => { try { return localStorage.getItem(TOKEN_KEY) ?? ''; } catch { return ''; } });
-  const [tokenDraft, setTokenDraft] = useState(token);
-  const [showToken, setShowToken] = useState(false);
+  const [settings, setSettings] = useState<ClientSettings>(() => loadClientSettings(DEFAULT_SERVER_URL));
   const [drawer, setDrawer] = useState<DrawerTab | null>(null);
-  const api = useMemo(() => new KeroApi({ serverUrl: SERVER_URL, token }), [token]);
+  const api = useMemo(() => new KeroApi({ serverUrl: settings.serverUrl, token: settings.token }), [settings]);
   const infoApi = useMemo(() => createInfoApi(api), [api]);
 
   const [status, setStatus] = useState<'connecting' | 'online' | 'offline' | 'auth'>('connecting');
@@ -46,7 +43,7 @@ export function App() {
   latestIdRef.current = briefings[0]?.id ?? null;
 
   const fail = useCallback((err: unknown) => {
-    if (err instanceof ApiError && err.status === 401) { setStatus('auth'); setShowToken(true); setError('需要有效 Token'); return; }
+    if (err instanceof ApiError && err.status === 401) { setStatus('auth'); setDrawer('general'); setError('需要 Token'); return; }
     setError(err instanceof Error ? err.message : String(err));
   }, []);
 
@@ -180,7 +177,12 @@ export function App() {
     );
   };
 
-  const enabledTags = profile?.tags.filter((t) => t.enabled).length ?? 0;
+  const handleSaveSettings = (next: ClientSettings) => {
+    const saved = saveClientSettings({ serverUrl: next.serverUrl || DEFAULT_SERVER_URL, token: next.token });
+    setSettings({ serverUrl: saved.serverUrl || DEFAULT_SERVER_URL, token: saved.token });
+    setError(null);
+  };
+
   const interest = selected?.entries.filter((e) => e.track === 'interest') ?? [];
   const globalEntries = selected?.entries.filter((e) => e.track !== 'interest') ?? [];
 
@@ -191,23 +193,28 @@ export function App() {
           <span className={`h-2 w-2 rounded-full ${status === 'online' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-400' : 'bg-rose-500'}`} />
           <span>Kero Info</span>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button type="button" disabled={running} onClick={() => void handleRun()} className="rounded-md bg-zinc-900 px-2.5 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900">{running ? '拉取中...' : '立即拉取'}</button>
-          <button type="button" onClick={() => void infoApi.setPulse(!pulseOn).then(setPulseOn).catch(fail)} className={`${BTN} ${pulseOn ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : ''}`}>突发 Pulse {pulseOn ? '开' : '关'}</button>
-          <button type="button" onClick={() => setDrawer((d) => (d === 'profile' ? null : 'profile'))} className={BTN}>偏好{enabledTags ? ` ${enabledTags}` : ''}</button>
-          <button type="button" onClick={() => setDrawer((d) => (d === 'sources' ? null : 'sources'))} className={BTN}>信源{sources.length ? ` ${sources.length}` : ''}</button>
-          <button type="button" onClick={() => setShowToken((v) => !v)} className={BTN}>Token</button>
+        <div className="flex items-center gap-1.5">
+          <button type="button" disabled={running} onClick={() => void handleRun()} className="rounded-md bg-zinc-900 px-2.5 py-1 text-xs text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900">{running ? '拉取中…' : '立即拉取'}</button>
+          <button type="button" onClick={() => setDrawer((d) => (d ? null : 'general'))} className={`${BTN} ${drawer ? 'border-zinc-400 bg-zinc-200/70 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100' : ''}`}>设置</button>
         </div>
       </header>
 
-      {showToken && (
-        <form onSubmit={(e) => { e.preventDefault(); const v = tokenDraft.trim(); setToken(v); setShowToken(false); try { if (v) localStorage.setItem(TOKEN_KEY, v); else localStorage.removeItem(TOKEN_KEY); } catch {} }} className="flex items-center gap-2 border-b border-zinc-200 bg-zinc-100/70 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-          <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} placeholder="Bearer Token" className="min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950" />
-          <button type="submit" className={BTN}>保存</button>
-        </form>
+      {drawer && (
+        <Drawer
+          tab={drawer}
+          onTabChange={setDrawer}
+          settings={settings}
+          defaultServerUrl={DEFAULT_SERVER_URL}
+          pulseOn={pulseOn}
+          profile={profile}
+          sources={sources}
+          onSaveSettings={handleSaveSettings}
+          onTogglePulse={() => void infoApi.setPulse(!pulseOn).then(setPulseOn).catch(fail)}
+          onSaveProfile={handleSaveProfile}
+          onSaveSources={handleSaveSources}
+          onClose={() => setDrawer(null)}
+        />
       )}
-
-      {drawer && <Drawer tab={drawer} profile={profile} sources={sources} onClose={() => setDrawer(null)} onSaveProfile={handleSaveProfile} onSaveSources={handleSaveSources} />}
       {(error || notice) && (
         <div className={`flex items-center justify-between border-b px-4 py-1.5 text-xs ${error ? 'border-rose-500/20 bg-rose-500/10 text-rose-700 dark:text-rose-300' : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'}`}>
           <span>{error ?? notice}</span>
@@ -241,7 +248,7 @@ export function App() {
                   <section className="space-y-3">
                     <div className="flex items-center justify-between text-xs font-medium">
                       <span>我关心的 ({interest.length})</span>
-                      {interest.length === 0 && <button type="button" onClick={() => setDrawer('profile')} className="font-normal text-zinc-400 underline">配置标签</button>}
+                      {interest.length === 0 && <button type="button" onClick={() => setDrawer('feeds')} className="font-normal text-zinc-400 underline">去订阅设置</button>}
                     </div>
                     {interest.length > 0 ? interest.map(renderCard) : <div className="rounded-lg border border-dashed border-zinc-200 px-3 py-4 text-center text-xs text-zinc-400 dark:border-zinc-800">暂无命中关注标签的条目</div>}
                   </section>

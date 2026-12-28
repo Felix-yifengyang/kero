@@ -34,13 +34,11 @@ export interface PetPulseOptions {
 const MAX_TOP_WINDOWS = 5;
 const MAX_OTHER_EVENTS = 20;
 const MAX_EVENT_DATA_CHARS = 200;
-const SPEAK_THRESHOLD = 0.65;
 const PET_PULSE_SOURCE = 'kero-pulse';
 const DEFAULT_PET_EVENTS = ['window.focused', 'user.idle', 'user.active'] as const;
 const DEFAULT_PROMPT = [
-  '你是 Kero。现在是你主动检查用户最近活动的时间。',
-  '只有确有值得简短提一句的内容时，直接输出那一句话（中文，口语，简短）。',
-  '否则只输出 SKIP，不要解释。',
+  '你是 Kero。现在是你根据用户最近活动决定是否主动写一封信的时间。',
+  '有值得聊或提醒的内容时，用自然口语的中文写给用户；没有值得说的内容就只输出 SKIP，不要解释。',
 ].join('\n');
 
 function compactData(data: unknown): unknown {
@@ -167,35 +165,6 @@ export function createPetPulse(options: PetPulseOptions): Pulse {
           void options.memory.processObservation(observation, latestEventId).catch((err: unknown) => {
             console.error('[pet-pulse] memory error:', err instanceof Error ? err.message : String(err));
           });
-        }
-      }
-
-      if (options.judge) {
-        let speakAns;
-        try {
-          const answers = await options.judge.judge(
-            { time: timeText, summary },
-            {
-              speak: {
-                type: 'noul',
-                instructions:
-                  '根据用户这段桌面活动统计，此刻是否确有必要简短提醒或搭一句？（常规切屏、正常工作、无异常变化一律算否）',
-              },
-            },
-          );
-          speakAns = answers['speak'];
-        } catch (err: unknown) {
-          console.error('[pet-pulse] judge error:', err instanceof Error ? err.message : String(err));
-          return { acted: false, meta: { judgeError: true } };
-        }
-        if (speakAns?.type !== 'noul' || speakAns.noul < SPEAK_THRESHOLD) {
-          return {
-            acted: false,
-            meta: {
-              gated: true,
-              ...(speakAns?.type === 'noul' ? { noul: speakAns.noul } : {}),
-            },
-          };
         }
       }
 

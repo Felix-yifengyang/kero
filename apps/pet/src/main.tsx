@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ChatView } from './views/ChatView.tsx';
+import { MailboxView } from './views/MailboxView.tsx';
 import { PetView } from './views/PetView.tsx';
 import './index.css';
 
@@ -11,6 +11,6 @@ const view = new URLSearchParams(window.location.search).get('view');
 
 createRoot(root).render(
   <StrictMode>
-    {view === 'chat' ? <ChatView /> : <PetView />}
+    {view === 'chat' ? <MailboxView /> : <PetView />}
   </StrictMode>,
 );

@@ -4,6 +4,7 @@ interface ActionBarProps {
   centerX: number;
   winW: number;
   bottom: number;
+  flat?: boolean;
   walkEnabled: boolean;
   onTalk: () => void;
   onHistory: () => void;
@@ -54,11 +55,12 @@ function PixelOrb({ left, bottom, label, onClick, children }: OrbProps) {
   );
 }
 
-/** 悬停时浮在宠物头顶呈弧形排列的 3 个独立像素球（对话 / 历史 / 散步）。 */
+/** 悬停时浮在宠物头顶呈弧形排列的 3 个独立像素球（写信 / 信箱 / 散步）。 */
 export function ActionBar({
   centerX,
   winW,
   bottom,
+  flat = false,
   walkEnabled,
   onTalk,
   onHistory,
@@ -69,11 +71,11 @@ export function ActionBar({
 
   return (
     <>
-      <PixelOrb left={clampLeft(-29)} bottom={bottom} label="对话" onClick={onTalk}>
-        <path d="M3 4h7v4H6L4 10V8H3V4zm1 1v2h5V5H4z" />
+      <PixelOrb left={clampLeft(-29)} bottom={bottom} label="写信" onClick={onTalk}>
+        <path d="M3 4h7v5H3V4zm1 1v3h5V5H4zm0 0h1v1H4V5zm4 0h1v1H8V5zM5 6h1v1H5V6zm2 0h1v1H7V6zM6 7h1v1H6V7z" />
       </PixelOrb>
 
-      <PixelOrb left={clampLeft(0)} bottom={bottom + 8} label="历史" onClick={onHistory}>
+      <PixelOrb left={clampLeft(0)} bottom={flat ? bottom : bottom + 8} label="信箱" onClick={onHistory}>
         <path d="M4 4h5v1H4V4zm0 2h5v1H4V6zm0 2h4v1H4V8z" />
       </PixelOrb>
 

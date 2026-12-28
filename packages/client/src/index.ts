@@ -25,6 +25,31 @@ export interface TaskItem {
   readonly intervalMs?: number; readonly scope: 'main' | 'isolated'; readonly status: 'pending' | 'done' | 'failed' | 'cancelled'; readonly error?: string;
 }
 
+export interface ClientSettings { readonly serverUrl: string; readonly token: string }
+export const CLIENT_SETTINGS_KEYS = { serverUrl: 'kero_server_url', token: 'kero_token' } as const;
+
+export function loadClientSettings(defaultUrl: string): ClientSettings {
+  const fallback = defaultUrl.replace(/\/$/, '');
+  try {
+    const serverUrl = (localStorage.getItem(CLIENT_SETTINGS_KEYS.serverUrl)?.trim() || fallback).replace(/\/$/, '');
+    const token = localStorage.getItem(CLIENT_SETTINGS_KEYS.token) ?? '';
+    return { serverUrl, token };
+  } catch {
+    return { serverUrl: fallback, token: '' };
+  }
+}
+
+export function saveClientSettings(settings: ClientSettings): ClientSettings {
+  const clean = { serverUrl: settings.serverUrl.trim().replace(/\/$/, ''), token: settings.token.trim() };
+  try {
+    if (clean.serverUrl) localStorage.setItem(CLIENT_SETTINGS_KEYS.serverUrl, clean.serverUrl);
+    else localStorage.removeItem(CLIENT_SETTINGS_KEYS.serverUrl);
+    if (clean.token) localStorage.setItem(CLIENT_SETTINGS_KEYS.token, clean.token);
+    else localStorage.removeItem(CLIENT_SETTINGS_KEYS.token);
+  } catch {}
+  return clean;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }

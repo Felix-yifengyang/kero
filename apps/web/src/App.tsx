@@ -1,24 +1,19 @@
-import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ChatMessageItem, KeroApi, type PendingApproval } from '@kero/client';
+import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ApiError, type ChatMessageItem, type ClientSettings, KeroApi, loadClientSettings, type PendingApproval, saveClientSettings } from '@kero/client';
 import { DebugDrawer, type DebugTab } from './DebugDrawer.tsx';
 
-const resolveServerUrl = () =>
-  (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 
-const TOKEN_KEY = 'kero_token';
 const PAGE_SIZE = 6;
 const sortItems = (xs: ChatMessageItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
 const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function App() {
-  const serverUrl = useMemo(resolveServerUrl, []);
-  const [token, setToken] = useState(() => { try { return localStorage.getItem(TOKEN_KEY) ?? ''; } catch { return ''; } });
-  const [tokenDraft, setTokenDraft] = useState(token);
-  const [showToken, setShowToken] = useState(false);
+  const [settings, setSettings] = useState<ClientSettings>(() => loadClientSettings(DEFAULT_SERVER_URL));
   const [panel, setPanel] = useState<DebugTab | null>(null);
-  const api = useMemo(() => new KeroApi({ serverUrl, token }), [serverUrl, token]);
+  const api = useMemo(() => new KeroApi({ serverUrl: settings.serverUrl, token: settings.token }), [settings]);
 
   const [items, setItems] = useState<ChatMessageItem[]>([]);
   const [streaming, setStreaming] = useState<{ id: string; text: string; tool?: string } | null>(null);
@@ -44,7 +39,7 @@ export function App() {
   const restoreScroll = useRef<{ h: number; top: number } | null>(null);
 
   const fail = useCallback((err: unknown) => {
-    if (err instanceof ApiError && err.status === 401) { setStatus('auth'); setShowToken(true); setError('需要有效的 Token'); return; }
+    if (err instanceof ApiError && err.status === 401) { setStatus('auth'); setPanel('general'); setError('需要 Token'); return; }
     setError(err instanceof Error ? err.message : String(err));
   }, []);
 
@@ -135,6 +130,11 @@ export function App() {
                 return { ...rest, text: cleanText };
               });
             },
+            onEvent: (name, data) => {
+              if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
+              const enabled = (data as { enabled?: unknown }).enabled;
+              if (typeof enabled === 'boolean') setPulseEnabled(enabled);
+            },
           });
         } catch (err) {
           if (!active || ctrl.signal.aborted) return;
@@ -177,12 +177,9 @@ export function App() {
     try { setPulseEnabled(await api.setPulse(!pulseEnabled)); } catch (err) { fail(err); } finally { setPulseBusy(false); }
   };
 
-  const handleSaveToken = (e: FormEvent) => {
-    e.preventDefault();
-    const next = tokenDraft.trim();
-    try { if (next) localStorage.setItem(TOKEN_KEY, next); else localStorage.removeItem(TOKEN_KEY); } catch { /* ignore */ }
-    setToken(next);
-    setShowToken(false);
+  const handleSaveSettings = (next: ClientSettings) => {
+    const saved = saveClientSettings({ serverUrl: next.serverUrl || DEFAULT_SERVER_URL, token: next.token });
+    setSettings({ serverUrl: saved.serverUrl || DEFAULT_SERVER_URL, token: saved.token });
     setError(null);
   };
 
@@ -215,38 +212,31 @@ export function App() {
           <span className={`h-2 w-2 rounded-full ${dot}`} />
           <span className="text-sm font-medium tracking-tight">Kero</span>
         </div>
-        <div className="flex items-center gap-1.5">
-          {([['health', '状态'], ['tasks', '任务'], ['files', '文件']] as const).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setPanel((p) => (p === id ? null : id))}
-              className={`rounded-md border px-2 py-1 text-xs transition ${
-                panel === id
-                  ? 'border-zinc-400 bg-zinc-200/70 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100'
-                  : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-          <button type="button" disabled={pulseBusy} onClick={() => void handleTogglePulse()} className={`rounded-md border px-2.5 py-1 text-xs transition disabled:opacity-50 ${pulseEnabled ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'}`}>
-            Pulse {pulseEnabled ? '开' : '关'}
-          </button>
-          <button type="button" onClick={() => { setTokenDraft(token); setShowToken((v) => !v); }} className="rounded-md border border-zinc-300 px-2 py-1 text-xs text-zinc-600 transition hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900">
-            Token
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setPanel((p) => (p ? null : 'general'))}
+          className={`rounded-md border px-2.5 py-1 text-xs transition ${panel ? 'border-zinc-400 bg-zinc-200/70 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100' : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'}`}
+        >
+          设置
+        </button>
       </header>
 
-      {showToken && (
-        <form onSubmit={handleSaveToken} className="flex shrink-0 items-center gap-2 border-b border-zinc-200 bg-zinc-100/70 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900/60">
-          <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} placeholder="KERO_TOKEN" autoComplete="off" className="min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs outline-none focus:border-zinc-500 dark:border-zinc-700 dark:bg-zinc-950" />
-          <button type="submit" className="rounded-md bg-zinc-900 px-2.5 py-1 text-xs text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200">保存</button>
-        </form>
-      )}
       {error && <div className="shrink-0 border-b border-rose-500/20 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-700 dark:text-rose-300">{error}</div>}
-      {panel && <DebugDrawer api={api} tab={panel} onClose={() => setPanel(null)} onError={fail} />}
+      {panel && (
+        <DebugDrawer
+          api={api}
+          tab={panel}
+          onTabChange={setPanel}
+          settings={settings}
+          defaultServerUrl={DEFAULT_SERVER_URL}
+          pulseEnabled={pulseEnabled}
+          pulseBusy={pulseBusy}
+          onSaveSettings={handleSaveSettings}
+          onTogglePulse={() => void handleTogglePulse()}
+          onClose={() => setPanel(null)}
+          onError={fail}
+        />
+      )}
 
       <main ref={listRef} onScroll={(e) => { const el = e.currentTarget; stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (el.scrollTop < 60 && hasMoreRef.current && !loadingRef.current) void loadOlder(); }} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto flex max-w-2xl flex-col gap-3">

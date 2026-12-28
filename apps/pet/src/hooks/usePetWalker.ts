@@ -5,7 +5,7 @@ import type { PetFacing } from '../components/PixelPet.tsx';
 export const COMPACT_W = 108;
 export const COMPACT_H = 118;
 export const EXPANDED_W = 300;
-export const EXPANDED_H = 276;
+export const EXPANDED_H = 300;
 export const PET_BOX = 84;
 
 export type AirState = 'ground' | 'grab' | 'fall';
