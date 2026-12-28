@@ -27,6 +27,14 @@ export interface TaskItem {
 
 export interface ClientSettings { readonly serverUrl: string; readonly token: string }
 export const CLIENT_SETTINGS_KEYS = { serverUrl: 'kero_server_url', token: 'kero_token' } as const;
+export const DEFAULT_SERVER_URL = 'http://127.0.0.1:3210';
+
+export const sortMessages = (xs: readonly ChatMessageItem[]): ChatMessageItem[] =>
+  [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
+export const mergeMessages = (prev: readonly ChatMessageItem[], incoming: readonly ChatMessageItem[]): ChatMessageItem[] =>
+  sortMessages(Array.from(new Map([...incoming, ...prev].map((i) => [i.id, i])).values()));
+export const formatTime = (ts: number): string =>
+  new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function loadClientSettings(defaultUrl: string): ClientSettings {
   const fallback = defaultUrl.replace(/\/$/, '');
@@ -106,6 +114,32 @@ export class KeroApi {
   cancelTask = async (id: string) => { await this.request(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', timeoutMs: 5_000 }); };
   fetchFile = async (name: EditableFileName) => { const b = await this.request<{ content?: unknown }>(`/files/${encodeURIComponent(name)}`, { timeoutMs: 5_000 }); return typeof b.content === 'string' ? b.content : ''; };
   saveFile = async (name: EditableFileName, content: string) => { await this.request(`/files/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ content }) }); };
+
+  async streamWithRetry(
+    signal: AbortSignal,
+    handlers: StreamHandlers,
+    hooks: { readonly onError?: (err: unknown) => 'stop' | void; readonly onReconnect?: () => void } = {},
+  ): Promise<void> {
+    let attempt = 0;
+    while (!signal.aborted) {
+      try {
+        await this.consumeStream(signal, {
+          ...handlers,
+          onOpen: () => { attempt = 0; handlers.onOpen(); },
+        });
+      } catch (err) {
+        if (signal.aborted) return;
+        if (hooks.onError?.(err) === 'stop') return;
+      }
+      if (signal.aborted) return;
+      await new Promise<void>((resolve) => {
+        const done = () => { clearTimeout(t); signal.removeEventListener('abort', done); resolve(); };
+        const t = setTimeout(done, Math.min(1000 * 2 ** attempt++, 10_000));
+        signal.addEventListener('abort', done, { once: true });
+      });
+      if (!signal.aborted) hooks.onReconnect?.();
+    }
+  }
 
   async consumeStream(signal: AbortSignal, handlers: StreamHandlers): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });

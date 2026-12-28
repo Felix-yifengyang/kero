@@ -67,7 +67,7 @@ fn main() {
     let server_url =
         env_trimmed("KERO_SERVER_URL").unwrap_or_else(|| "http://127.0.0.1:3210".to_string());
     let token = env_trimmed("KERO_TOKEN");
-    let poll_ms = parse_positive_u64("KERO_POLL_MS", 3_000);
+    let poll_ms = parse_positive_u64("KERO_POLL_MS", 1_000);
     let idle_threshold_sec = parse_positive_u64("KERO_IDLE_SECONDS", 300);
     let ignore_apps: Vec<String> = env::var("KERO_IGNORE_APPS")
         .unwrap_or_default()

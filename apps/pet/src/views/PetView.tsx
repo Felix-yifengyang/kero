@@ -1,5 +1,5 @@
 import { type PointerEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { CLIENT_SETTINGS_KEYS, type ClientSettings, KeroApi, loadClientSettings } from '@kero/client';
+import { CLIENT_SETTINGS_KEYS, type ClientSettings, DEFAULT_SERVER_URL as FALLBACK_URL, KeroApi, loadClientSettings } from '@kero/client';
 import { isTauri, openPetMenu, setObserver, toggleChat } from '../lib/desktop.ts';
 import { MailboxView } from './MailboxView.tsx';
 import { ActionBar } from '../components/ActionBar.tsx';
@@ -16,7 +16,7 @@ import {
   usePetWalker,
 } from '../hooks/usePetWalker.ts';
 
-const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || FALLBACK_URL).replace(/\/$/, '');
 
 interface DragOrigin {
   pointerId: number;

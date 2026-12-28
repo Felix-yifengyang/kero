@@ -69,11 +69,6 @@ export async function setObserver(enabled: boolean, serverUrl: string, token?: s
   await invoke('set_observer', { enabled, serverUrl, token: token || null });
 }
 
-export async function showChat(): Promise<void> {
-  if (!isTauri()) return;
-  await invoke('show_chat');
-}
-
 export async function hideChat(): Promise<void> {
   if (!isTauri()) return;
   await invoke('hide_chat');

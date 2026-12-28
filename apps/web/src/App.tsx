@@ -1,14 +1,12 @@
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ChatMessageItem, type ClientSettings, KeroApi, loadClientSettings, type PendingApproval, saveClientSettings } from '@kero/client';
+import { ApiError, type ChatMessageItem, type ClientSettings, DEFAULT_SERVER_URL as FALLBACK_URL, formatTime, KeroApi, loadClientSettings, mergeMessages, type PendingApproval, saveClientSettings } from '@kero/client';
 import { DebugDrawer, type DebugTab } from './DebugDrawer.tsx';
 
-const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || FALLBACK_URL).replace(/\/$/, '');
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 
 const PAGE_SIZE = 6;
-const sortItems = (xs: ChatMessageItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
-const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function App() {
   const [settings, setSettings] = useState<ClientSettings>(() => loadClientSettings(DEFAULT_SERVER_URL));
@@ -45,7 +43,7 @@ export function App() {
 
   const mergeItems = useCallback((incoming: readonly ChatMessageItem[]) => {
     for (const item of incoming) seenIds.current.add(item.id);
-    setItems((prev) => sortItems(Array.from(new Map([...incoming, ...prev].map((i) => [i.id, i])).values())));
+    setItems((prev) => mergeMessages(prev, incoming));
   }, []);
 
   const loadOlder = useCallback(async () => {
@@ -69,8 +67,6 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    let timer: number | undefined;
-    let attempt = 0;
     const ctrl = new AbortController();
     seenIds.current = new Set();
     cursorTs.current = undefined;
@@ -93,61 +89,56 @@ export function App() {
       mergeItems(page.messages);
     }).catch((err) => { if (active) fail(err); });
 
-    (async () => {
-      while (active) {
-        try {
-          await api.consumeStream(ctrl.signal, {
-            onOpen: () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
-            onMessage: (m) => {
-              if (!active) return;
-              if (m.role !== 'user') setStreaming(null);
-              if (!seenIds.current.has(m.id)) mergeItems([m]);
-            },
-            onApproval: (ev) => {
-              if (!active) return;
-              if (ev.state === 'requested') {
-                setApprovals((prev) => (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item]));
-              } else {
-                setApprovals((prev) => prev.filter((x) => x.id !== ev.id));
-              }
-            },
-            onDelta: (ev) => {
-              if (!active) return;
-              setStreaming((prev) => {
-                const same = prev && prev.id === ev.streamId;
-                const curText = same ? prev.text : '';
-                if (!curText && !ev.delta.trim()) return same ? prev : null;
-                return same ? { ...prev, text: curText + ev.delta } : { id: ev.streamId, text: ev.delta.trimStart() };
-              });
-            },
-            onToolStatus: (ev) => {
-              if (!active) return;
-              setStreaming((prev) => {
-                const base = prev && prev.id === ev.streamId ? prev : { id: ev.streamId, text: '' };
-                const cleanText = base.text.trim() ? base.text : '';
-                if (ev.status === 'start') return { ...base, text: cleanText, tool: ev.name };
-                const { tool: _, ...rest } = base;
-                return { ...rest, text: cleanText };
-              });
-            },
-            onEvent: (name, data) => {
-              if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
-              const enabled = (data as { enabled?: unknown }).enabled;
-              if (typeof enabled === 'boolean') setPulseEnabled(enabled);
-            },
+    void api.streamWithRetry(
+      ctrl.signal,
+      {
+        onOpen: () => { if (active) { setStatus('online'); setError(null); } },
+        onMessage: (m) => {
+          if (!active) return;
+          if (m.role !== 'user') setStreaming(null);
+          if (!seenIds.current.has(m.id)) mergeItems([m]);
+        },
+        onApproval: (ev) => {
+          if (!active) return;
+          setApprovals((prev) => (ev.state === 'requested'
+            ? (prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item])
+            : prev.filter((x) => x.id !== ev.id)));
+        },
+        onDelta: (ev) => {
+          if (!active) return;
+          setStreaming((prev) => {
+            const same = prev && prev.id === ev.streamId;
+            const curText = same ? prev.text : '';
+            if (!curText && !ev.delta.trim()) return same ? prev : null;
+            return same ? { ...prev, text: curText + ev.delta } : { id: ev.streamId, text: ev.delta.trimStart() };
           });
-        } catch (err) {
-          if (!active || ctrl.signal.aborted) return;
-          if (err instanceof ApiError && err.status === 401) { fail(err); return; }
+        },
+        onToolStatus: (ev) => {
+          if (!active) return;
+          setStreaming((prev) => {
+            const base = prev && prev.id === ev.streamId ? prev : { id: ev.streamId, text: '' };
+            const cleanText = base.text.trim() ? base.text : '';
+            if (ev.status === 'start') return { ...base, text: cleanText, tool: ev.name };
+            const { tool: _, ...rest } = base;
+            return { ...rest, text: cleanText };
+          });
+        },
+        onEvent: (name, data) => {
+          if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
+          const enabled = (data as { enabled?: unknown }).enabled;
+          if (typeof enabled === 'boolean') setPulseEnabled(enabled);
+        },
+      },
+      {
+        onError: (err) => {
+          if (err instanceof ApiError && err.status === 401) { fail(err); return 'stop'; }
           setStatus('offline');
-        }
-        if (!active) return;
-        await new Promise<void>((r) => { timer = window.setTimeout(r, Math.min(1000 * 2 ** attempt++, 10_000)); });
-        if (active) setStatus('connecting');
-      }
-    })();
+        },
+        onReconnect: () => setStatus('connecting'),
+      },
+    );
 
-    return () => { active = false; if (timer !== undefined) window.clearTimeout(timer); ctrl.abort(); };
+    return () => { active = false; ctrl.abort(); };
   }, [api, fail, mergeItems]);
 
   useLayoutEffect(() => {
@@ -251,7 +242,7 @@ export function App() {
             <div key={item.id} className={`flex flex-col gap-1 ${item.role === 'user' ? 'items-end' : 'items-start'}`}>
               <div className="flex items-center gap-1.5 px-1 text-[11px] text-zinc-400">
                 {item.role === 'pulse' && <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">Pulse</span>}
-                <span>{fmtTime(item.ts)}</span>
+                <span>{formatTime(item.ts)}</span>
               </div>
               <div className={`max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${item.role === 'user' ? 'bg-zinc-900 text-zinc-50 dark:bg-zinc-100 dark:text-zinc-900' : item.role === 'pulse' ? 'border border-amber-500/25 bg-amber-500/5 text-zinc-900 dark:text-zinc-100' : 'border border-zinc-200 bg-white text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100'}`}>
                 {item.text}

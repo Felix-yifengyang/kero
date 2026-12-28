@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ChatMessage } from '@kero/shared';
 import type { MemoryEntry } from '@kero/core';
-import { canonicalizeUrl, toSafeHttpUrl } from './ingest.ts';
+import { canonicalizeUrl, runPool, toSafeHttpUrl } from './ingest.ts';
 import { formatProfileContext, hasActiveProfileInterests } from './profile.ts';
 import type {
   BriefingEntry, InfoBriefing, InfoBriefingKind, InfoBriefingTrack, InfoPipelineConfig,
@@ -125,14 +125,6 @@ const toScore = (v: unknown) => {
   return Number.isFinite(n) ? Math.min(10, Math.max(0, n)) : 0;
 };
 
-async function mapPool<T, R>(items: readonly T[], conc: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const n = Math.max(1, Math.min(Math.floor(num(conc, 4, 1)), items.length || 1));
-  const out = new Array<R>(items.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: n }, async () => { while (i < items.length) { const idx = i++; out[idx] = await fn(items[idx]!); } }));
-  return out;
-}
-
 function buildEval(cluster: RawStoryCluster, hasSignal: boolean, raw: { isSpam: boolean; blocked: boolean; fitScore: number; objectiveScore: number; fitReason: string; objectiveReason: string }): StoryEvaluation {
   const fitScore = hasSignal && !raw.blocked && !raw.isSpam ? round(toScore(raw.fitScore)) : 0;
   const objectiveScore = !raw.isSpam ? round(toScore(raw.objectiveScore)) : 0;
@@ -172,7 +164,7 @@ export async function evaluateStories(clusters: readonly RawStoryCluster[], deps
     profileText ? `用户偏好：\n${profileText}` : '', memoryText ? `长期记忆：\n${memoryText}` : '',
   ].filter(Boolean).join('\n');
 
-  await mapPool(chunks, cfg?.scoreConcurrency ?? 4, async (chunk) => {
+  await runPool(chunks, cfg?.scoreConcurrency ?? 4, async (chunk) => {
     const payload = chunk.map((c) => ({ storyId: c.storyId, headline: c.headline, sources: c.independentSources.length, summary: c.items[0]?.summary?.slice(0, 240) }));
     try {
       const res = await deps.model.chat([{ role: 'system', content: sys }, { role: 'user', content: JSON.stringify(payload) }], { json: true, temperature: 0.2 });
@@ -222,7 +214,7 @@ export async function writeBriefingEntries(selected: readonly SelectedStoryForWr
     cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '', profileCtx ? `偏好：\n${profileCtx}` : '', memCtx ? `记忆：\n${memCtx}` : '',
   ].filter(Boolean).join('\n');
 
-  return mapPool(selected, cfg?.scoreConcurrency ?? 4, async ({ evaluation: ev, track }) => {
+  return runPool(selected, cfg?.scoreConcurrency ?? 4, async ({ evaluation: ev, track }) => {
     const items = [...ev.cluster.items].sort((a, b) => b.publishedAt - a.publishedAt);
     const nameById = new Map(items.map((i) => [i.sourceId, i.sourceName]));
     const urls = [...new Set(items.map((i) => toSafeHttpUrl(canonicalizeUrl(i.url)) ?? toSafeHttpUrl(i.url)).filter((u): u is string => Boolean(u)))];

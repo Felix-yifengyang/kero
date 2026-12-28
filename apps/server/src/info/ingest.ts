@@ -152,7 +152,7 @@ async function fetchText(url: string, init: RequestInit, opt: IngestOptions): Pr
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function runPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function runPool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const n = Math.max(1, Math.min(Number.isFinite(limit) ? Math.floor(limit) : 4, items.length || 1));
   const out = new Array<R>(items.length);
   let i = 0;

@@ -1,12 +1,12 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ClientSettings, KeroApi, loadClientSettings, saveClientSettings } from '@kero/client';
+import { ApiError, type ClientSettings, DEFAULT_SERVER_URL as FALLBACK_URL, KeroApi, loadClientSettings, saveClientSettings } from '@kero/client';
 import {
   createInfoApi, isInfoBriefing, type InfoBriefingEntry, type InfoBriefingItem,
   type InfoInteractionAction, type InfoProfileData, type InfoProfileSaveInput, type InfoSourceConfig,
 } from './api.ts';
 import { Drawer, type DrawerTab } from './Drawer.tsx';
 
-const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || FALLBACK_URL).replace(/\/$/, '');
 const BTN = 'rounded-md border border-zinc-300 px-2.5 py-1 text-xs text-zinc-600 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900';
 
 const safeUrl = (raw?: string) => {
@@ -50,8 +50,6 @@ export function App() {
   useEffect(() => {
     const sid = ++sessionRef.current;
     let active = true;
-    let timer: number | undefined;
-    let attempt = 0;
     const ctrl = new AbortController();
     setStatus('connecting'); setError(null);
 
@@ -63,31 +61,27 @@ export function App() {
       if (pu.status === 'fulfilled') setPulseOn(pu.value); else fail(pu.reason);
     });
 
-    const connect = async () => {
-      while (active) {
-        try {
-          await api.consumeStream(ctrl.signal, {
-            onOpen: () => { if (!active) return; attempt = 0; setStatus('online'); },
-            onMessage: () => {},
-            onEvent: (name, data) => {
-              if (!active || name !== 'briefing' || !isInfoBriefing(data)) return;
-              const prevLatest = latestIdRef.current;
-              setBriefings((prev) => sortDesc([data, ...prev]));
-              setSelectedId((cur) => (!cur || cur === prevLatest ? data.id : cur));
-              setNotice(data.kind === 'breaking' ? '收到突发快讯' : '收到新速报');
-            },
-          });
-        } catch (err) {
-          if (!active || ctrl.signal.aborted) break;
-          if (err instanceof ApiError && err.status === 401) { fail(err); break; }
+    void api.streamWithRetry(
+      ctrl.signal,
+      {
+        onOpen: () => { if (active) setStatus('online'); },
+        onMessage: () => {},
+        onEvent: (name, data) => {
+          if (!active || name !== 'briefing' || !isInfoBriefing(data)) return;
+          const prevLatest = latestIdRef.current;
+          setBriefings((prev) => sortDesc([data, ...prev]));
+          setSelectedId((cur) => (!cur || cur === prevLatest ? data.id : cur));
+          setNotice(data.kind === 'breaking' ? '收到突发快讯' : '收到新速报');
+        },
+      },
+      {
+        onError: (err) => {
+          if (err instanceof ApiError && err.status === 401) { fail(err); return 'stop'; }
           setStatus('offline');
-        }
-        if (!active) break;
-        await new Promise<void>((r) => { timer = window.setTimeout(r, Math.min(15_000, 1_000 * 2 ** Math.min(attempt++, 4))); });
-      }
-    };
-    void connect();
-    return () => { active = false; ctrl.abort(); if (timer !== undefined) clearTimeout(timer); };
+        },
+      },
+    );
+    return () => { active = false; ctrl.abort(); };
   }, [api, infoApi, fail]);
 
   const selected = useMemo(() => briefings.find((b) => b.id === selectedId) ?? briefings[0] ?? null, [briefings, selectedId]);

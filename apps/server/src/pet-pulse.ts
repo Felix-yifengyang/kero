@@ -1,29 +1,30 @@
-import { Pulse, type EventBus, type MemorySystem } from '@kero/core';
-import type { Channel, ChatMessage, JudgeProvider, KeroEvent, ModelProvider } from '@kero/shared';
+import { Pulse, type ContextManager, type EventBus, type MemorySystem } from '@kero/core';
+import type { Channel, ChatMessage, KeroEvent, ModelProvider } from '@kero/shared';
 
-export interface WindowDuration {
+export interface ActivityNode {
   readonly app: string;
-  readonly title: string;
   readonly seconds: number;
+  readonly title: string;
 }
 
-export interface ActivitySummary {
+export interface ActivityEdge {
+  readonly from: string;
+  readonly to: string;
   readonly count: number;
-  readonly switches: number;
-  readonly byApp: Record<string, number>;
-  readonly topWindows: readonly WindowDuration[];
-  readonly otherEvents: readonly {
-    readonly time: string;
-    readonly type: string;
-    readonly data: unknown;
-  }[];
+}
+
+export interface ActivityGraph {
+  readonly start: string;
+  readonly end: string;
+  readonly nodes: readonly ActivityNode[];
+  readonly edges: readonly ActivityEdge[];
 }
 
 export interface PetPulseOptions {
   readonly bus: EventBus;
   readonly model: ModelProvider;
   readonly channel: Channel;
-  readonly judge?: JudgeProvider;
+  readonly context?: ContextManager;
   readonly memory?: MemorySystem;
   readonly eventTypes?: readonly string[];
   readonly intervalMs?: number;
@@ -31,121 +32,145 @@ export interface PetPulseOptions {
   readonly systemPrompt?: string;
 }
 
-const MAX_TOP_WINDOWS = 5;
-const MAX_OTHER_EVENTS = 20;
-const MAX_EVENT_DATA_CHARS = 200;
+const MAX_NODES = 6;
+const MAX_EDGES = 8;
+const IDLE_NODE = '离开';
 const PET_PULSE_SOURCE = 'kero-pulse';
 const DEFAULT_PET_EVENTS = ['window.focused', 'user.idle', 'user.active'] as const;
 const DEFAULT_PROMPT = [
-  '你是 Kero。现在是你根据用户最近活动决定是否主动写一封信的时间。',
-  '有值得聊或提醒的内容时，用自然口语的中文写给用户；没有值得说的内容就只输出 SKIP，不要解释。',
+  '你是陪在用户桌面的 Kero。',
+  '结合下面的活动流转、你们聊过的话题和记忆，有感而发给用户写一封自然的信；没什么想说的就输出 SKIP。',
 ].join('\n');
 
-function compactData(data: unknown): unknown {
-  if (data === undefined || data === null) return data;
-  try {
-    const raw = JSON.stringify(data);
-    if (typeof raw !== 'string') return data;
-    return raw.length > MAX_EVENT_DATA_CHARS ? `${raw.slice(0, MAX_EVENT_DATA_CHARS)}...` : data;
-  } catch {
-    return '[unserializable]';
-  }
+const fmtClock = (ts: number) =>
+  new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+const fmtDuration = (seconds: number) => {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.round(seconds / 60);
+  return mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60 ? `${mins % 60}m` : ''}` : `${mins}m`;
+};
+
+function readRecord(data: unknown): Record<string, unknown> | undefined {
+  return typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : undefined;
 }
 
-function readWindow(event: KeroEvent): { app: string; title: string } | undefined {
-  if (typeof event.data !== 'object' || event.data === null) return undefined;
-  const record = event.data as Record<string, unknown>;
-  const app = record['app'];
-  const title = record['title'];
-  if (typeof app !== 'string') return undefined;
-  return { app, title: typeof title === 'string' ? title : '' };
+function readDurationSec(rec: Record<string, unknown> | undefined): number | undefined {
+  const raw = rec?.['durationSec'];
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : undefined;
 }
 
-/** 桌宠业务活动统计：切屏次数、各程序停留秒数、停留最久的前 5 个窗口，以及非窗口事件。 */
-export function summarizeActivity(events: readonly KeroEvent[], now: number): ActivitySummary {
+/** 把桌面事件聚合成有向流转图：起止节点、各应用停留时长与代表标题、节点间跳转次数。 */
+export function buildActivityGraph(events: readonly KeroEvent[], now: number): ActivityGraph | null {
   const appSeconds = new Map<string, number>();
-  const windowSeconds = new Map<string, { app: string; title: string; seconds: number }>();
-  const otherEvents: { time: string; type: string; data: unknown }[] = [];
+  const appTitles = new Map<string, Map<string, number>>();
+  const edgeCounts = new Map<string, { from: string; to: string; count: number }>();
 
-  let switches = 0;
+  let start: string | undefined;
+  let prevNode: string | undefined;
   let current: { app: string; title: string; since: number } | undefined;
 
-  const credit = (until: number): void => {
-    if (!current) return;
-    const seconds = Math.max(0, Math.round((until - current.since) / 1000));
-    if (seconds === 0) return;
-
-    appSeconds.set(current.app, (appSeconds.get(current.app) ?? 0) + seconds);
-    const key = `${current.app}\0${current.title}`;
-    const existing = windowSeconds.get(key);
-    if (existing) {
-      existing.seconds += seconds;
-    } else {
-      windowSeconds.set(key, { app: current.app, title: current.title, seconds });
+  const credit = (app: string, title: string, seconds: number) => {
+    if (seconds <= 0) return;
+    appSeconds.set(app, (appSeconds.get(app) ?? 0) + seconds);
+    if (title) {
+      let titles = appTitles.get(app);
+      if (!titles) {
+        titles = new Map();
+        appTitles.set(app, titles);
+      }
+      titles.set(title, (titles.get(title) ?? 0) + seconds);
     }
   };
 
+  const addEdge = (from: string | undefined, to: string) => {
+    if (!from || from === to) return;
+    const key = `${from}\0${to}`;
+    const existing = edgeCounts.get(key);
+    if (existing) existing.count++;
+    else edgeCounts.set(key, { from, to, count: 1 });
+  };
+
   for (const event of events) {
+    const rec = readRecord(event.data);
     if (event.type === 'window.focused') {
-      const win = readWindow(event);
-      if (!win) continue;
-      credit(event.ts);
-      switches++;
-      current = { app: win.app, title: win.title, since: event.ts };
+      const app = typeof rec?.['app'] === 'string' ? rec['app'] : undefined;
+      if (!app) continue;
+      const title = typeof rec?.['title'] === 'string' ? rec['title'] : '';
+      if (current) {
+        const dur = readDurationSec(rec) ?? Math.max(0, Math.round((event.ts - current.since) / 1000));
+        credit(current.app, current.title, dur);
+      }
+      start ??= app;
+      addEdge(prevNode, app);
+      prevNode = app;
+      current = { app, title, since: event.ts };
       continue;
     }
 
     if (event.type === 'user.idle') {
-      credit(event.ts);
-      current = undefined;
+      if (current) {
+        const dur = readDurationSec(rec) ?? Math.max(0, Math.round((event.ts - current.since) / 1000));
+        credit(current.app, current.title, dur);
+        current = undefined;
+      }
+      start ??= IDLE_NODE;
+      addEdge(prevNode, IDLE_NODE);
+      prevNode = IDLE_NODE;
+      continue;
     }
 
-    otherEvents.push({
-      time: new Date(event.ts).toLocaleString('zh-CN', { hour12: false }),
-      type: event.type,
-      data: compactData(event.data),
+    if (event.type === 'user.active') {
+      const idleSec = typeof rec?.['idleSec'] === 'number' && Number.isFinite(rec['idleSec']) ? Math.round(rec['idleSec']) : 0;
+      if (idleSec > 0) credit(IDLE_NODE, '', idleSec);
+      start ??= IDLE_NODE;
+      prevNode = IDLE_NODE;
+    }
+  }
+
+  if (current) {
+    credit(current.app, current.title, Math.max(0, Math.round((now - current.since) / 1000)));
+  }
+
+  if (!start || !prevNode) return null;
+
+  const nodes: ActivityNode[] = [...appSeconds.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_NODES)
+    .map(([app, seconds]) => {
+      const titles = appTitles.get(app);
+      const topTitle = titles ? [...titles.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '' : '';
+      return { app, seconds, title: topTitle };
     });
-  }
 
-  credit(now);
+  const edges: ActivityEdge[] = [...edgeCounts.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, MAX_EDGES);
 
-  const byApp: Record<string, number> = {};
-  for (const [app, seconds] of [...appSeconds.entries()].sort((a, b) => b[1] - a[1])) {
-    byApp[app] = seconds;
-  }
-
-  const topWindows = [...windowSeconds.values()]
-    .sort((a, b) => b.seconds - a.seconds)
-    .slice(0, MAX_TOP_WINDOWS);
-
-  return {
-    count: events.length,
-    switches,
-    byApp,
-    topWindows,
-    otherEvents: otherEvents.slice(-MAX_OTHER_EVENTS),
-  };
+  return { start, end: prevNode, nodes, edges };
 }
 
-function formatObservation(summary: ActivitySummary, timeText: string): string | null {
-  const apps = Object.entries(summary.byApp)
-    .slice(0, 5)
-    .map(([app, sec]) => `${app}(${Math.max(1, Math.round(sec / 60))}分钟)`);
-  if (apps.length === 0 && summary.otherEvents.length === 0) return null;
-  const parts = [`[${timeText}] 桌面活动观察：切屏 ${summary.switches} 次`];
-  if (apps.length > 0) parts.push(`主要应用：${apps.join('、')}`);
-  if (summary.topWindows.length > 0) {
-    const titles = summary.topWindows
-      .slice(0, 3)
-      .map((w) => (w.title ? `${w.app}:${w.title}` : w.app));
-    parts.push(`停留窗口：${titles.join('；')}`);
+/** 序列化为极简纯文本边表，同时供 LLM 与记忆观察沉淀复用。 */
+export function formatActivityGraph(graph: ActivityGraph, fromTs: number, toTs: number): string {
+  const lines = [`[${fmtClock(fromTs)}–${fmtClock(toTs)}] 起于 ${graph.start} → 止于 ${graph.end}`];
+  if (graph.nodes.length > 0) {
+    lines.push('节点:');
+    for (const n of graph.nodes) {
+      lines.push(`- ${n.app} ${fmtDuration(n.seconds)}${n.title ? ` (${n.title})` : ''}`);
+    }
   }
-  return parts.join('；');
+  if (graph.edges.length > 0) {
+    lines.push('流转:');
+    for (const e of graph.edges) {
+      lines.push(`- ${e.from} -> ${e.to}: ${e.count}`);
+    }
+  }
+  return lines.join('\n');
 }
 
-/** 桌宠业务层 Pulse：默默向底座沉淀活动观察，并在拐点时经哨兵门决定是否主动搭话。 */
+/** 桌宠业务层 Pulse：沉淀活动流转观察，并复用 ContextManager 自然写信。 */
 export function createPetPulse(options: PetPulseOptions): Pulse {
-  const systemPrompt = options.systemPrompt ?? DEFAULT_PROMPT;
+  const prompt = options.systemPrompt ?? DEFAULT_PROMPT;
   const allowedEvents = new Set<string>(options.eventTypes ?? DEFAULT_PET_EVENTS);
 
   return new Pulse({
@@ -156,25 +181,23 @@ export function createPetPulse(options: PetPulseOptions): Pulse {
     ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
     ...(options.cooldownMs !== undefined ? { cooldownMs: options.cooldownMs } : {}),
     onBatch: async ({ events, now, latestEventId }) => {
-      const summary = summarizeActivity(events, now);
-      const timeText = new Date(now).toLocaleString('zh-CN', { hour12: false });
+      const graph = buildActivityGraph(events, now);
+      if (!graph) return { acted: false };
 
+      const flowText = formatActivityGraph(graph, events[0]!.ts, now);
       if (options.memory) {
-        const observation = formatObservation(summary, timeText);
-        if (observation) {
-          void options.memory.processObservation(observation, latestEventId).catch((err: unknown) => {
-            console.error('[pet-pulse] memory error:', err instanceof Error ? err.message : String(err));
-          });
-        }
+        void options.memory.processObservation(flowText, latestEventId).catch((err: unknown) => {
+          console.error('[pet-pulse] memory error:', err instanceof Error ? err.message : String(err));
+        });
       }
 
-      const messages: ChatMessage[] = [
-        { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: `当前时间：${timeText}\n本段活动统计：\n${JSON.stringify(summary)}`,
-        },
-      ];
+      const userPrompt = `${prompt}\n\n${flowText}`;
+      const messages: ChatMessage[] = options.context
+        ? await options.context.buildMessages(userPrompt, latestEventId, undefined, now)
+        : [
+            { role: 'system', content: prompt },
+            { role: 'user', content: flowText },
+          ];
 
       const reply = (await options.model.chat(messages)).content.trim();
       if (!reply || /^SKIP\b/i.test(reply)) return { acted: false };

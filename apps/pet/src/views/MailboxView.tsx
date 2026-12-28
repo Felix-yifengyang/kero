@@ -1,14 +1,12 @@
 import { type FormEvent, type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, type ChatMessageItem, type ClientSettings, KeroApi, loadClientSettings, type PendingApproval, saveClientSettings } from '@kero/client';
+import { ApiError, type ChatMessageItem, type ClientSettings, DEFAULT_SERVER_URL as FALLBACK_URL, formatTime, KeroApi, loadClientSettings, mergeMessages, type PendingApproval, saveClientSettings } from '@kero/client';
 import { hideChat, startDrag } from '../lib/desktop.ts';
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
 type MailFilter = 'all' | 'incoming' | 'sent';
 
 const PAGE_SIZE = 12;
-const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || 'http://127.0.0.1:3210').replace(/\/$/, '');
-const sortItems = (xs: ChatMessageItem[]) => [...xs].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
-const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || FALLBACK_URL).replace(/\/$/, '');
 const dateKey = (ts: number) => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const formatDateLabel = (ts: number) => {
   const now = new Date();
@@ -76,7 +74,7 @@ export function MailboxView({ onClose }: { onClose?: () => void }) {
 
   const mergeItems = useCallback((incoming: readonly ChatMessageItem[]) => {
     for (const item of incoming) seenIds.current.add(item.id);
-    setItems((prev) => sortItems(Array.from(new Map([...incoming, ...prev].map((i) => [i.id, i])).values())));
+    setItems((prev) => mergeMessages(prev, incoming));
   }, []);
 
   const loadOlder = useCallback(async () => {
@@ -95,8 +93,6 @@ export function MailboxView({ onClose }: { onClose?: () => void }) {
 
   useEffect(() => {
     let active = true;
-    let timer: number | undefined;
-    let attempt = 0;
     const ctrl = new AbortController();
     seenIds.current = new Set();
     cursorTs.current = undefined;
@@ -116,39 +112,36 @@ export function MailboxView({ onClose }: { onClose?: () => void }) {
       mergeItems(page.messages);
     }).catch((err) => { if (active) fail(err); });
 
-    (async () => {
-      while (active) {
-        try {
-          await api.consumeStream(ctrl.signal, {
-            onOpen: () => { if (active) { attempt = 0; setStatus('online'); setError(null); } },
-            onMessage: (m) => { if (!active) return; if (m.role !== 'user') setWriting(null); if (!seenIds.current.has(m.id)) mergeItems([m]); },
-            onApproval: (ev) => {
-              if (!active) return;
-              setApprovals((p) => (ev.state === 'requested' ? (p.some((x) => x.id === ev.item.id) ? p : [...p, ev.item]) : p.filter((x) => x.id !== ev.id)));
-            },
-            onDelta: (ev) => { if (active) setWriting((p) => (p?.id === ev.streamId ? p : { id: ev.streamId })); },
-            onToolStatus: (ev) => {
-              if (!active) return;
-              setWriting((p) => (ev.status === 'start' ? { id: ev.streamId, tool: ev.name } : p?.id === ev.streamId ? { id: ev.streamId } : p));
-            },
-            onEvent: (name, data) => {
-              if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
-              const enabled = (data as { enabled?: unknown }).enabled;
-              if (typeof enabled === 'boolean') setPulseEnabled(enabled);
-            },
-          });
-        } catch (err) {
-          if (!active || ctrl.signal.aborted) return;
-          if (err instanceof ApiError && err.status === 401) { fail(err); return; }
+    void api.streamWithRetry(
+      ctrl.signal,
+      {
+        onOpen: () => { if (active) { setStatus('online'); setError(null); } },
+        onMessage: (m) => { if (!active) return; if (m.role !== 'user') setWriting(null); if (!seenIds.current.has(m.id)) mergeItems([m]); },
+        onApproval: (ev) => {
+          if (!active) return;
+          setApprovals((p) => (ev.state === 'requested' ? (p.some((x) => x.id === ev.item.id) ? p : [...p, ev.item]) : p.filter((x) => x.id !== ev.id)));
+        },
+        onDelta: (ev) => { if (active) setWriting((p) => (p?.id === ev.streamId ? p : { id: ev.streamId })); },
+        onToolStatus: (ev) => {
+          if (!active) return;
+          setWriting((p) => (ev.status === 'start' ? { id: ev.streamId, tool: ev.name } : p?.id === ev.streamId ? { id: ev.streamId } : p));
+        },
+        onEvent: (name, data) => {
+          if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
+          const enabled = (data as { enabled?: unknown }).enabled;
+          if (typeof enabled === 'boolean') setPulseEnabled(enabled);
+        },
+      },
+      {
+        onError: (err) => {
+          if (err instanceof ApiError && err.status === 401) { fail(err); return 'stop'; }
           setStatus('offline');
-        }
-        if (!active) return;
-        await new Promise<void>((r) => { timer = window.setTimeout(r, Math.min(1000 * 2 ** attempt++, 10_000)); });
-        if (active) setStatus('connecting');
-      }
-    })();
+        },
+        onReconnect: () => setStatus('connecting'),
+      },
+    );
 
-    return () => { active = false; if (timer) window.clearTimeout(timer); ctrl.abort(); };
+    return () => { active = false; ctrl.abort(); };
   }, [api, fail, mergeItems]);
 
   const grouped = useMemo(() => {
@@ -297,7 +290,7 @@ export function MailboxView({ onClose }: { onClose?: () => void }) {
                     <span className={`absolute top-0 bottom-0 left-0 w-1 ${m.stripe}`} />
                     <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-dashed border-[#1f3a2e]/20 pb-1 pl-1">
                       <span className={`rounded-sm border px-1.5 py-0.5 text-[10px] font-medium leading-none ${m.badge}`}>{m.label}</span>
-                      <span className="font-mono text-[10px] text-[#1f3a2e]/55">{fmtTime(item.ts)}</span>
+                      <span className="font-mono text-[10px] text-[#1f3a2e]/55">{formatTime(item.ts)}</span>
                     </div>
                     <div className="pl-1 text-xs leading-relaxed whitespace-pre-wrap break-words">{item.text}</div>
                   </article>

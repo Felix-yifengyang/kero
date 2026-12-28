@@ -281,7 +281,7 @@ fn set_observer(
             obs.tick();
             match lock.lock() {
                 Ok(done) if !*done => {
-                    let _ = cvar.wait_timeout(done, Duration::from_secs(3));
+                    let _ = cvar.wait_timeout(done, Duration::from_secs(1));
                 }
                 _ => break,
             }

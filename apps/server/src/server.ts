@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, ContextManager, DocStore, EventBus, MemorySystem, TaskScheduler } from '@kero/core';
+import { Agent, type BeforeToolCallHook, ContextManager, DocStore, EventBus, MemorySystem, TaskScheduler } from '@kero/core';
 import type { Channel, EventQuery, JudgeProvider, KeroEvent, ModelProvider, NewEvent } from '@kero/shared';
 import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
@@ -502,7 +502,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const beforeToolCall = (call: { name: string; args: Record<string, unknown>; id: string }, tool: { name: string; kind: 'core' | 'extension'; description: string; parameters: Record<string, unknown>; execute: (args: Record<string, unknown>) => Promise<string> }) => {
+  const beforeToolCall: BeforeToolCallHook = (call, tool) => {
     if (call.name === 'bash') {
       return approvals.request(call, tool);
     }
@@ -528,7 +528,7 @@ async function main(): Promise<void> {
     bus,
     model,
     channel: eventChannel,
-    ...(judge ? { judge } : {}),
+    context,
     ...(memory ? { memory } : {}),
   });
   pulse.start();
