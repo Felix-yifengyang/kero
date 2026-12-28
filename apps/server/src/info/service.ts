@@ -1,11 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { loadMemoryEntries, Pulse, type EventBus, type MemoryEntry } from '@kero/core';
+import { loadMemoryEntries, Pulse, type DocStore, type EventBus, type MemoryEntry } from '@kero/core';
 import type { KeroEvent } from '@kero/shared';
 import { canonicalizeUrl, ingestSources, isValidGithubRepo, toSafeHttpUrl, type IngestOptions } from './ingest.ts';
 import { clusterRawItems, evaluateStories, formatBriefingMarkdown, runInfoPipeline, writeBriefingEntries } from './pipeline.ts';
-import { loadInfoProfile, MAX_INFO_PROFILE_BYTES, saveInfoProfile, serializeInfoProfileMarkdown } from './profile.ts';
+import { INFO_PROFILE_DOC, loadInfoProfile, MAX_INFO_PROFILE_BYTES, saveInfoProfile, serializeInfoProfileMarkdown } from './profile.ts';
 import {
   INFO_BRIEFING_SOURCE, INFO_EVENTS, INFO_PULSE_SOURCE,
   type InfoBriefing, type InfoController, type InfoControllerOptions, type InfoInteractionAction,
@@ -64,10 +62,10 @@ async function loadDedupSets(bus: EventBus, now: number, days: number) {
   return { seenUrls, seenStoryKeys };
 }
 
-async function loadContextFiles(profilePath?: string, memoryPath?: string): Promise<{ profile?: InfoProfile; memories?: readonly MemoryEntry[] }> {
+async function loadContextFiles(docs?: DocStore, profileDocName = INFO_PROFILE_DOC, memoryPath?: string): Promise<{ profile?: InfoProfile; memories?: readonly MemoryEntry[] }> {
   let profile: InfoProfile | undefined;
   let memories: readonly MemoryEntry[] | undefined;
-  if (profilePath) try { profile = await loadInfoProfile(profilePath); } catch {}
+  if (docs) try { profile = await loadInfoProfile(docs, profileDocName); } catch {}
   if (memoryPath) try { memories = await loadMemoryEntries(memoryPath); } catch {}
   return { ...(profile ? { profile } : {}), ...(memories ? { memories } : {}) };
 }
@@ -76,7 +74,8 @@ export interface PublishBriefingOptions {
   readonly bus: EventBus;
   readonly model: InfoPulseOptions['model'];
   readonly judge?: InfoPulseOptions['judge'];
-  readonly profileFilePath?: string;
+  readonly docs?: DocStore;
+  readonly profileDocName?: string;
   readonly memoryFilePath?: string;
   readonly config?: InfoPulseOptions['config'];
   readonly dedupLookbackDays?: number;
@@ -87,7 +86,7 @@ export async function publishInfoBriefing(items: readonly RawInfoItem[], opt: Pu
   const now = num(opt.now ?? opt.config?.now, Date.now());
   const [{ seenUrls, seenStoryKeys }, ctx] = await Promise.all([
     loadDedupSets(opt.bus, now, num(opt.dedupLookbackDays, 7, 0)),
-    loadContextFiles(opt.profileFilePath, opt.memoryFilePath),
+    loadContextFiles(opt.docs, opt.profileDocName, opt.memoryFilePath),
   ]);
   const briefing = await runInfoPipeline(items, { model: opt.model, ...(opt.judge ? { judge: opt.judge } : {}), ...ctx, seenUrls, seenStoryKeys }, { ...opt.config, now });
   if (briefing.entries.length > 0) {
@@ -128,7 +127,11 @@ export function createInfoPulse(opt: InfoPulseOptions): Pulse {
   const judgeMin = num(opt.breakingJudgeThreshold, 0.7, 0, 1);
 
   return new Pulse({
-    bus: opt.bus, source: INFO_PULSE_SOURCE, filter: (e) => e.type === INFO_EVENTS.fetched,
+    bus: opt.bus,
+    channel: opt.channel,
+    ...(opt.beforeTick ? { beforeTick: opt.beforeTick } : {}),
+    source: INFO_PULSE_SOURCE,
+    filter: (e) => e.type === INFO_EVENTS.fetched,
     intervalMs: num(opt.intervalMs, 3_600_000, 1_000, 2_147_483_647),
     cooldownMs: num(opt.cooldownMs, 30 * 60_000, 0),
     onBatch: async ({ events, now, latestEventId }) => {
@@ -136,7 +139,7 @@ export function createInfoPulse(opt: InfoPulseOptions): Pulse {
       if (!items.length) return { acted: false };
       const [{ seenUrls, seenStoryKeys }, ctx] = await Promise.all([
         loadDedupSets(opt.bus, now, num(opt.dedupLookbackDays, 7, 0)),
-        loadContextFiles(opt.profileFilePath, opt.memoryFilePath),
+        loadContextFiles(opt.docs, opt.profileDocName, opt.memoryFilePath),
       ]);
       const eff = { ...opt.config, now };
       const clusters = clusterRawItems(items, eff, seenUrls, seenStoryKeys);
@@ -166,17 +169,13 @@ export function createInfoPulse(opt: InfoPulseOptions): Pulse {
         markdown: formatBriefingMarkdown(entries, now, 'breaking'),
         stats: { inputCount: items.length, prefilteredCount: clusters.reduce((s, c) => s + c.items.length, 0), scoredCount: evals.length, passedCount: cands.length, clusterCount: clusters.length, publishedCount: entries.length },
       };
-      await opt.channel.send(briefing.markdown);
       await opt.bus.emit({ type: INFO_EVENTS.briefing, source: INFO_PULSE_SOURCE, ts: now, cause: latestEventId, data: briefing });
-      await opt.bus.emit({ type: 'agent.replied', source: INFO_PULSE_SOURCE, ts: now, cause: latestEventId, data: { text: briefing.markdown } });
-      return { acted: true, meta: { briefingId: briefing.id, published: entries.length } };
+      return { acted: true, reply: briefing.markdown, meta: { briefingId: briefing.id, published: entries.length } };
     },
   });
 }
 
-const stripToken = (s: InfoSource): InfoSource => (s.kind === 'github-releases' ? (({ token: _t, ...rest }) => rest)(s) : s);
-
-function validateSources(raw: unknown, existingTokens: ReadonlyMap<string, string>): { ok: true; value: InfoSource[] } | { ok: false; error: string } {
+function validateSources(raw: unknown): { ok: true; value: InfoSource[] } | { ok: false; error: string } {
   if (!Array.isArray(raw) || raw.length > 50) return { ok: false, error: 'sources 须为不超过 50 项的数组' };
   const seen = new Set<string>();
   const out: InfoSource[] = [];
@@ -204,53 +203,62 @@ function validateSources(raw: unknown, existingTokens: ReadonlyMap<string, strin
     } else if (item['kind'] === 'github-releases') {
       const repo = typeof item['repo'] === 'string' ? item['repo'].trim() : '';
       if (!isValidGithubRepo(repo)) return { ok: false, error: `${id}.repo 须为 owner/repo` };
-      const rawTok = item['token'];
-      const token = rawTok === undefined ? existingTokens.get(id) : typeof rawTok === 'string' && rawTok.trim() && !CTRL.test(rawTok) ? rawTok.trim() : undefined;
-      out.push({ kind: 'github-releases', ...base, repo, ...(token ? { token } : {}) });
+      out.push({ kind: 'github-releases', ...base, repo });
     } else return { ok: false, error: `未知 kind：${String(item['kind'])}` };
   }
   return { ok: true, value: out };
 }
 
-export function createInfoController(opt: InfoControllerOptions): InfoController {
-  const sourcesPath = resolve(opt.dataDir, 'info-sources.json');
-  const profilePath = resolve(opt.dataDir, 'INFO.md');
-  const intervalMs = Math.floor(num(opt.intervalMs ?? Number(process.env['KERO_INFO_INTERVAL_MS']), 3_600_000, 1_000, 2_147_483_647));
-  const infoPulse = createInfoPulse({
-    bus: opt.bus, model: opt.model, channel: opt.channel, intervalMs, profileFilePath: profilePath,
-    ...(opt.judge ? { judge: opt.judge } : {}), ...(opt.memoryFilePath ? { memoryFilePath: opt.memoryFilePath } : {}),
-    ...(opt.config ? { config: opt.config } : {}), ...(opt.dedupLookbackDays !== undefined ? { dedupLookbackDays: opt.dedupLookbackDays } : {}),
+async function loadSources(bus: EventBus): Promise<readonly InfoSource[]> {
+  const latest = await bus.query({
+    type: INFO_EVENTS.sourcesUpdated,
+    source: INFO_BRIEFING_SOURCE,
+    order: 'desc',
+    limit: 1,
   });
-  infoPulse.start();
-  infoPulse.stop();
+  const rec = latest[0]?.data;
+  if (!isRec(rec)) return DEFAULT_INFO_SOURCES;
+  const v = validateSources(rec['sources']);
+  return v.ok ? v.value : DEFAULT_INFO_SOURCES;
+}
 
+export function createInfoController(opt: InfoControllerOptions): InfoController {
+  opt.docs.register(INFO_PROFILE_DOC);
+  const intervalMs = Math.floor(num(opt.intervalMs ?? Number(process.env['KERO_INFO_INTERVAL_MS']), 3_600_000, 1_000, 2_147_483_647));
+  const ingestOpt: IngestOptions | undefined = opt.githubToken ? { githubToken: opt.githubToken } : undefined;
   let running = false;
-  let pulseEnabled = false;
-  let timer: NodeJS.Timeout | undefined;
 
-  const loadSources = async (): Promise<readonly InfoSource[]> => {
-    try {
-      const parsed: unknown = JSON.parse(await readFile(sourcesPath, 'utf8'));
-      const list = Array.isArray(parsed) ? parsed : isRec(parsed) ? parsed['sources'] : undefined;
-      const v = validateSources(list, new Map());
-      if (!v.ok) throw new Error(v.error);
-      return v.value;
-    } catch (err: unknown) {
-      if ((err as { code?: unknown } | null)?.code === 'ENOENT') return DEFAULT_INFO_SOURCES;
-      throw err;
-    }
+  const infoPulse = createInfoPulse({
+    bus: opt.bus,
+    model: opt.model,
+    channel: opt.channel,
+    intervalMs,
+    docs: opt.docs,
+    beforeTick: async () => {
+      if (running) return;
+      await ingestSourcesToBus(await loadSources(opt.bus), opt.bus, ingestOpt);
+    },
+    ...(opt.judge ? { judge: opt.judge } : {}),
+    ...(opt.memoryFilePath ? { memoryFilePath: opt.memoryFilePath } : {}),
+    ...(opt.config ? { config: opt.config } : {}),
+    ...(opt.dedupLookbackDays !== undefined ? { dedupLookbackDays: opt.dedupLookbackDays } : {}),
+  });
+
+  const offBriefing = opt.emitSse
+    ? opt.bus.on(INFO_EVENTS.briefing, (event) => {
+        if (event.source === INFO_BRIEFING_SOURCE || event.source === INFO_PULSE_SOURCE) {
+          opt.emitSse?.('briefing', event.data);
+        }
+      })
+    : undefined;
+
+  const stop = () => {
+    infoPulse.stop();
+    offBriefing?.();
   };
-  const loadTokens = async () => {
-    const map = new Map<string, string>();
-    try {
-      const list = await loadSources();
-      for (const s of list) if (s.kind === 'github-releases' && s.token) map.set(s.id, s.token);
-    } catch {}
-    return map;
-  };
-  const stop = () => { pulseEnabled = false; if (timer) { clearInterval(timer); timer = undefined; } infoPulse.stop(); };
 
   return {
+    name: 'info',
     matches: (p) => INFO_PATHS.has(p),
     stop,
     async handleRequest(req, res, url, method, { readObject, sendJson }) {
@@ -268,18 +276,21 @@ export function createInfoController(opt: InfoControllerOptions): InfoController
         return sendJson(res, 200, { briefings }), true;
       }
       if (url.pathname === '/info/sources') {
-        if (method === 'GET') return sendJson(res, 200, { sources: (await loadSources()).map(stripToken) }), true;
+        if (method === 'GET') return sendJson(res, 200, { sources: await loadSources(opt.bus) }), true;
         if (method === 'PUT') {
-          const v = validateSources((await readObject(req))['sources'], await loadTokens());
+          const v = validateSources((await readObject(req))['sources']);
           if (!v.ok) return sendJson(res, 400, { error: v.error }), true;
-          await mkdir(opt.dataDir, { recursive: true });
-          await writeFile(sourcesPath, `${JSON.stringify(v.value, null, 2)}\n`, 'utf8');
-          return sendJson(res, 200, { ok: true, sources: v.value.map(stripToken) }), true;
+          await opt.bus.emit({
+            type: INFO_EVENTS.sourcesUpdated,
+            source: INFO_BRIEFING_SOURCE,
+            data: { sources: v.value },
+          });
+          return sendJson(res, 200, { ok: true, sources: v.value }), true;
         }
         return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
       }
       if (url.pathname === '/info/profile') {
-        if (method === 'GET') return sendJson(res, 200, await loadInfoProfile(profilePath)), true;
+        if (method === 'GET') return sendJson(res, 200, await loadInfoProfile(opt.docs)), true;
         if (method === 'PUT') {
           const body = await readObject(req);
           let md: string;
@@ -294,20 +305,24 @@ export function createInfoController(opt: InfoControllerOptions): InfoController
             const notes = typeof body['notes'] === 'string' ? body['notes'] : '';
             md = serializeInfoProfileMarkdown({ tags, blocked, notes });
           } else return sendJson(res, 400, { error: '须提供 raw 或 tags' }), true;
-          return sendJson(res, 200, { ok: true, profile: await saveInfoProfile(profilePath, md) }), true;
+          return sendJson(res, 200, { ok: true, profile: await saveInfoProfile(opt.docs, md) }), true;
         }
         return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
       }
       if (url.pathname === '/info/run') {
         if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
-        if (running) return sendJson(res, 409, { error: '情报拉取正在进行中' }), true;
+        if (running || infoPulse.isRunning) return sendJson(res, 409, { error: '情报拉取正在进行中' }), true;
         running = true;
         try {
-          const ingest = await ingestSourcesToBus(await loadSources(), opt.bus);
+          const ingest = await ingestSourcesToBus(await loadSources(opt.bus), opt.bus, ingestOpt);
           const briefing = await publishInfoBriefing(ingest.items, {
-            bus: opt.bus, model: opt.model, profileFilePath: profilePath,
-            ...(opt.judge ? { judge: opt.judge } : {}), ...(opt.memoryFilePath ? { memoryFilePath: opt.memoryFilePath } : {}),
-            ...(opt.config ? { config: opt.config } : {}), ...(opt.dedupLookbackDays !== undefined ? { dedupLookbackDays: opt.dedupLookbackDays } : {}),
+            bus: opt.bus,
+            model: opt.model,
+            docs: opt.docs,
+            ...(opt.judge ? { judge: opt.judge } : {}),
+            ...(opt.memoryFilePath ? { memoryFilePath: opt.memoryFilePath } : {}),
+            ...(opt.config ? { config: opt.config } : {}),
+            ...(opt.dedupLookbackDays !== undefined ? { dedupLookbackDays: opt.dedupLookbackDays } : {}),
           });
           const payload: InfoRunResult = {
             ok: true, acted: briefing.entries.length > 0,
@@ -336,21 +351,13 @@ export function createInfoController(opt: InfoControllerOptions): InfoController
         if (opt.memory && obs) void opt.memory.processObservation(obs, ev.id, INFO_MEMORY_INSTRUCTIONS).catch((e: unknown) => console.error('[kero-info]', e instanceof Error ? e.message : String(e)));
         return sendJson(res, 201, { ok: true, id: ev.id }), true;
       }
-      if (method === 'GET') return sendJson(res, 200, { enabled: pulseEnabled }), true;
+      if (method === 'GET') return sendJson(res, 200, { enabled: infoPulse.isEnabled }), true;
       if (method === 'POST') {
         const enabled = (await readObject(req))['enabled'];
         if (typeof enabled !== 'boolean') return sendJson(res, 400, { error: 'enabled 必须是布尔值' }), true;
-        pulseEnabled = enabled;
-        if (enabled && !timer) {
-          timer = setInterval(() => {
-            if (running) return;
-            running = true;
-            void (async () => { await ingestSourcesToBus(await loadSources(), opt.bus); await infoPulse.runOnce(); })()
-              .catch((e: unknown) => console.error('[kero-info]', e instanceof Error ? e.message : String(e)))
-              .finally(() => { running = false; });
-          }, intervalMs);
-        } else if (!enabled && timer) { clearInterval(timer); timer = undefined; }
-        return sendJson(res, 200, { enabled: pulseEnabled }), true;
+        if (enabled) infoPulse.start();
+        else infoPulse.stop();
+        return sendJson(res, 200, { enabled: infoPulse.isEnabled }), true;
       }
       return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
     },

@@ -8,43 +8,13 @@ export type ApprovalEvent =
 export interface StreamDelta { readonly streamId: string; readonly delta: string }
 export interface StreamToolStatus { readonly streamId: string; readonly name: string; readonly kind: 'core' | 'extension'; readonly status: 'start' | 'done' | 'error' }
 
-export type InfoSourceKind = 'rss' | 'hn' | 'github-releases' | 'json';
-export type InfoSourceConfig =
-  | { readonly kind: 'rss'; readonly id: string; readonly name: string; readonly url: string; readonly limit?: number; readonly enabled?: boolean }
-  | { readonly kind: 'hn'; readonly id: string; readonly name: string; readonly feed?: 'top' | 'new' | 'best'; readonly apiBase?: string; readonly limit?: number; readonly enabled?: boolean }
-  | { readonly kind: 'github-releases'; readonly id: string; readonly name: string; readonly repo: string; readonly apiBase?: string; readonly token?: string; readonly limit?: number; readonly enabled?: boolean }
-  | { readonly kind: 'json'; readonly id: string; readonly name: string; readonly url: string; readonly itemsPath?: string; readonly limit?: number; readonly enabled?: boolean };
-
-export type InfoBriefingKind = 'scheduled' | 'breaking';
-export type InfoBriefingTrack = 'interest' | 'global' | 'breaking';
-export type InfoInteractionAction = 'opened' | 'saved' | 'dismissed' | 'asked';
-export interface InfoTagItem { readonly name: string; readonly enabled: boolean }
-export interface InfoProfileData { readonly tags: readonly InfoTagItem[]; readonly blocked: readonly string[]; readonly notes: string; readonly raw: string }
-export type InfoProfileSaveInput = { readonly raw: string } | { readonly tags: readonly InfoTagItem[]; readonly blocked: readonly string[]; readonly notes: string };
-export interface InfoBriefingEntry {
-  readonly storyId: string; readonly storyKey: string; readonly track?: InfoBriefingTrack; readonly title: string; readonly summary: string; readonly reason: string;
-  readonly tags: readonly string[]; readonly urls: readonly string[]; readonly sources: readonly string[]; readonly avgScore: number; readonly heat: number; readonly publishedAt: number;
-}
-export interface InfoBriefingStats {
-  readonly inputCount: number; readonly prefilteredCount: number; readonly scoredCount: number; readonly passedCount: number;
-  readonly clusterCount: number; readonly publishedCount: number; readonly interestCount?: number; readonly globalCount?: number;
-}
-export interface InfoBriefingItem { readonly id: string; readonly kind?: InfoBriefingKind; readonly generatedAt: number; readonly entries: readonly InfoBriefingEntry[]; readonly markdown: string; readonly stats: InfoBriefingStats }
-export interface InfoInteractionInput { readonly action: InfoInteractionAction; readonly title: string; readonly url?: string; readonly storyKey?: string; readonly tags?: readonly string[]; readonly note?: string }
-export interface InfoSourceFetchError { readonly sourceId: string; readonly sourceName: string; readonly error: string }
-export interface InfoRunResult {
-  readonly ok: boolean; readonly acted: boolean;
-  readonly ingest: { readonly fetched: number; readonly totalFetched: number; readonly dedupedCount: number; readonly errors: readonly InfoSourceFetchError[] };
-  readonly briefing?: InfoBriefingItem;
-}
-
 export interface StreamHandlers {
   readonly onOpen: () => void;
   readonly onMessage: (msg: ChatMessageItem) => void;
   readonly onApproval?: (event: ApprovalEvent) => void;
   readonly onDelta?: (event: StreamDelta) => void;
   readonly onToolStatus?: (event: StreamToolStatus) => void;
-  readonly onBriefing?: (briefing: InfoBriefingItem) => void;
+  readonly onEvent?: (eventName: string, data: unknown) => void;
 }
 
 export type EditableFileName = 'MEMORY.md' | 'SOUL.md' | 'RULES.md';
@@ -61,8 +31,6 @@ export class ApiError extends Error {
 }
 
 const isRole = (v: unknown): v is MessageRole => v === 'user' || v === 'assistant' || v === 'pulse';
-const isBriefing = (v: unknown): v is InfoBriefingItem =>
-  typeof v === 'object' && v !== null && typeof (v as Record<string, unknown>)['id'] === 'string' && Array.isArray((v as Record<string, unknown>)['entries']);
 
 export class KeroApi {
   private readonly baseUrl: string;
@@ -77,7 +45,7 @@ export class KeroApi {
     return { ...(json ? { 'Content-Type': 'application/json' } : {}), ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) };
   }
 
-  private async request<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+  async request<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
     const { timeoutMs = 8_000, ...rest } = init;
     const res = await fetch(`${this.baseUrl}${path}`, { ...rest, headers: this.headers(typeof rest.body === 'string'), signal: AbortSignal.timeout(timeoutMs) });
     const body = (await res.json().catch(() => ({}))) as { error?: unknown };
@@ -114,28 +82,6 @@ export class KeroApi {
   fetchFile = async (name: EditableFileName) => { const b = await this.request<{ content?: unknown }>(`/files/${encodeURIComponent(name)}`, { timeoutMs: 5_000 }); return typeof b.content === 'string' ? b.content : ''; };
   saveFile = async (name: EditableFileName, content: string) => { await this.request(`/files/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ content }) }); };
 
-  fetchInfoBriefings = async (limit = 20): Promise<readonly InfoBriefingItem[]> => {
-    const b = await this.request<{ briefings?: unknown }>(`/info/briefings?limit=${Math.max(1, Math.floor(limit))}`);
-    return Array.isArray(b.briefings) ? b.briefings.filter(isBriefing) : [];
-  };
-  fetchInfoSources = async (): Promise<readonly InfoSourceConfig[]> => {
-    const b = await this.request<{ sources?: unknown }>('/info/sources', { timeoutMs: 5_000 });
-    return Array.isArray(b.sources) ? (b.sources as InfoSourceConfig[]) : [];
-  };
-  saveInfoSources = async (sources: readonly InfoSourceConfig[]): Promise<readonly InfoSourceConfig[]> => {
-    const b = await this.request<{ sources?: unknown }>('/info/sources', { method: 'PUT', body: JSON.stringify({ sources }) });
-    return Array.isArray(b.sources) ? (b.sources as InfoSourceConfig[]) : [];
-  };
-  fetchInfoProfile = async (): Promise<InfoProfileData> => this.request<InfoProfileData>('/info/profile', { timeoutMs: 5_000 });
-  saveInfoProfile = async (input: InfoProfileSaveInput): Promise<InfoProfileData> => {
-    const b = await this.request<{ profile: InfoProfileData }>('/info/profile', { method: 'PUT', body: JSON.stringify(input) });
-    return b.profile;
-  };
-  runInfo = async (): Promise<InfoRunResult> => this.request<InfoRunResult>('/info/run', { method: 'POST', timeoutMs: 120_000 });
-  sendInfoInteraction = async (input: InfoInteractionInput): Promise<void> => { await this.request('/info/interact', { method: 'POST', body: JSON.stringify(input), timeoutMs: 5_000 }); };
-  getInfoPulse = async () => (await this.request<{ enabled?: unknown }>('/info/pulse', { timeoutMs: 5_000 })).enabled === true;
-  setInfoPulse = async (enabled: boolean) => (await this.request<{ enabled?: unknown }>('/info/pulse', { method: 'POST', body: JSON.stringify({ enabled }), timeoutMs: 5_000 })).enabled === true;
-
   async consumeStream(signal: AbortSignal, handlers: StreamHandlers): Promise<void> {
     const res = await fetch(`${this.baseUrl}/stream`, { headers: this.headers(), signal });
     if (!res.ok || !res.body) throw new ApiError(res.status, `SSE HTTP ${res.status}`);
@@ -165,7 +111,7 @@ export class KeroApi {
             }
             continue;
           }
-          if (eventName === 'briefing') { const p: unknown = JSON.parse(data); if (isBriefing(p)) handlers.onBriefing?.(p); continue; }
+          if (eventName) { handlers.onEvent?.(eventName, JSON.parse(data)); continue; }
           const p = JSON.parse(data) as Partial<ChatMessageItem>;
           if (typeof p.id === 'string' && typeof p.ts === 'number' && isRole(p.role) && typeof p.text === 'string') handlers.onMessage({ id: p.id, ts: p.ts, role: p.role, text: p.text });
         } catch {}

@@ -4,6 +4,7 @@ import type { InfoSource, IngestResult, RawInfoItem, SourceFetchError } from './
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 export interface IngestOptions {
   readonly fetchImpl?: FetchLike;
+  readonly githubToken?: string;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly now?: number;
@@ -186,7 +187,7 @@ export async function fetchSource(source: InfoSource, opt: IngestOptions = {}): 
   if (source.kind === 'github-releases') {
     if (!isValidGithubRepo(source.repo)) throw new Error(`无效仓库名：${source.repo}`);
     const base = (source.apiBase ?? 'https://api.github.com').replace(/\/+$/, '');
-    const headers: Record<string, string> = { Accept: 'application/vnd.github+json', ...(source.token ? { Authorization: `Bearer ${source.token}` } : {}) };
+    const headers: Record<string, string> = { Accept: 'application/vnd.github+json', ...(opt.githubToken ? { Authorization: `Bearer ${opt.githubToken}` } : {}) };
     const list = JSON.parse(await fetchText(`${base}/repos/${source.repo}/releases?per_page=${Math.min(limit, 100)}`, { headers }, opt)) as unknown;
     if (!Array.isArray(list)) return [];
     return list.flatMap((raw) => {

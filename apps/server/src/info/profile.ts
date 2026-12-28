@@ -1,7 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import type { DocStore } from '@kero/core';
 import type { InfoProfile, InfoTagItem } from './types.ts';
 
+export const INFO_PROFILE_DOC = 'INFO.md';
 export const MAX_INFO_PROFILE_BYTES = 32 * 1024;
 export const DEFAULT_INFO_PROFILE_MD = [
   '# Info 偏好',
@@ -89,18 +89,12 @@ export function formatProfileContext(p: InfoProfile | undefined): string {
   return parts.join('\n').slice(0, 1200);
 }
 
-export async function loadInfoProfile(filePath: string): Promise<InfoProfile> {
-  try {
-    return parseInfoProfileMarkdown(await readFile(filePath, 'utf8'));
-  } catch (err: unknown) {
-    if ((err as { code?: unknown } | null)?.code === 'ENOENT') return parseInfoProfileMarkdown(DEFAULT_INFO_PROFILE_MD);
-    throw err;
-  }
+export async function loadInfoProfile(docs: DocStore, docName = INFO_PROFILE_DOC): Promise<InfoProfile> {
+  const raw = await docs.read(docName);
+  return parseInfoProfileMarkdown(raw || DEFAULT_INFO_PROFILE_MD);
 }
 
-export async function saveInfoProfile(filePath: string, content: string): Promise<InfoProfile> {
-  if (Buffer.byteLength(content, 'utf8') > MAX_INFO_PROFILE_BYTES) throw new Error('INFO.md 超过 32KB 限制');
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, content, 'utf8');
+export async function saveInfoProfile(docs: DocStore, content: string, docName = INFO_PROFILE_DOC): Promise<InfoProfile> {
+  await docs.write(docName, content, MAX_INFO_PROFILE_BYTES);
   return parseInfoProfileMarkdown(content);
 }

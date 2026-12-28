@@ -53,7 +53,8 @@ function toTurn(event: KeroEvent): TurnEntry | undefined {
   if (typeof text !== 'string' || !text) return undefined;
   if (event.type === 'user.said') return { id: event.id, ts: event.ts, role: 'user', content: text };
   if (event.type === 'agent.replied') {
-    const content = event.source === 'kero-pulse' ? `[Pulse] ${text}` : text;
+    const via = (event.data as Record<string, unknown>)['via'];
+    const content = via === 'pulse' || event.source === 'kero-pulse' ? `[Pulse] ${text}` : text;
     return { id: event.id, ts: event.ts, role: 'assistant', content };
   }
   return undefined;

@@ -1,8 +1,13 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Channel, JudgeProvider, ModelProvider } from '@kero/shared';
-import type { EventBus, MemoryEntry, MemorySystem } from '@kero/core';
+import type { DocStore, EventBus, MemoryEntry, MemorySystem } from '@kero/core';
+import type { ServerModule, ServerRouteHelpers } from '../module.ts';
 
-export const INFO_EVENTS = { fetched: 'info.fetched', briefing: 'info.briefing', interacted: 'info.interacted' } as const;
+export const INFO_EVENTS = {
+  fetched: 'info.fetched',
+  briefing: 'info.briefing',
+  interacted: 'info.interacted',
+  sourcesUpdated: 'info.sources.updated',
+} as const;
 export const INFO_PULSE_SOURCE = 'kero-info-pulse';
 export const INFO_BRIEFING_SOURCE = 'kero-info';
 
@@ -21,7 +26,7 @@ export interface InfoProfile {
 export type InfoSource =
   | { readonly kind: 'rss'; readonly id: string; readonly name: string; readonly url: string; readonly limit?: number; readonly enabled?: boolean }
   | { readonly kind: 'hn'; readonly id: string; readonly name: string; readonly feed?: 'top' | 'new' | 'best'; readonly apiBase?: string; readonly limit?: number; readonly enabled?: boolean }
-  | { readonly kind: 'github-releases'; readonly id: string; readonly name: string; readonly repo: string; readonly apiBase?: string; readonly token?: string; readonly limit?: number; readonly enabled?: boolean }
+  | { readonly kind: 'github-releases'; readonly id: string; readonly name: string; readonly repo: string; readonly apiBase?: string; readonly limit?: number; readonly enabled?: boolean }
   | { readonly kind: 'json'; readonly id: string; readonly name: string; readonly url: string; readonly itemsPath?: string; readonly limit?: number; readonly enabled?: boolean };
 
 export interface RawInfoItem {
@@ -140,8 +145,10 @@ export interface InfoPulseOptions {
   readonly model: ModelProvider;
   readonly channel: Channel;
   readonly judge?: JudgeProvider;
-  readonly profileFilePath?: string;
+  readonly docs?: DocStore;
+  readonly profileDocName?: string;
   readonly memoryFilePath?: string;
+  readonly beforeTick?: (now: number) => Promise<void> | void;
   readonly config?: InfoPipelineConfig;
   readonly intervalMs?: number;
   readonly cooldownMs?: number;
@@ -153,10 +160,7 @@ export interface InfoPulseOptions {
   readonly breakingJudgeThreshold?: number;
 }
 
-export interface InfoRouteHelpers {
-  readonly readObject: (req: IncomingMessage) => Promise<Record<string, unknown>>;
-  readonly sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
-}
+export type InfoRouteHelpers = ServerRouteHelpers;
 
 export interface InfoRunResult {
   readonly ok: boolean;
@@ -169,7 +173,9 @@ export interface InfoControllerOptions {
   readonly bus: EventBus;
   readonly model: ModelProvider;
   readonly channel: Channel;
-  readonly dataDir: string;
+  readonly docs: DocStore;
+  readonly emitSse?: (event: string, data: unknown) => void;
+  readonly githubToken?: string;
   readonly judge?: JudgeProvider;
   readonly memory?: MemorySystem;
   readonly memoryFilePath?: string;
@@ -178,8 +184,4 @@ export interface InfoControllerOptions {
   readonly dedupLookbackDays?: number;
 }
 
-export interface InfoController {
-  readonly matches: (pathname: string) => boolean;
-  readonly handleRequest: (req: IncomingMessage, res: ServerResponse, url: URL, method: string, helpers: InfoRouteHelpers) => Promise<boolean>;
-  readonly stop: () => void;
-}
+export type InfoController = ServerModule;

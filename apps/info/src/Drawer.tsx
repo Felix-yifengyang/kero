@@ -1,5 +1,5 @@
 import { type FormEvent, useEffect, useState } from 'react';
-import type { InfoProfileData, InfoProfileSaveInput, InfoSourceConfig, InfoSourceKind, InfoTagItem } from '@kero/client';
+import type { InfoProfileData, InfoProfileSaveInput, InfoSourceConfig, InfoSourceKind, InfoTagItem } from './api.ts';
 
 export type DrawerTab = 'profile' | 'sources';
 

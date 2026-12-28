@@ -25,6 +25,7 @@ export interface PetPulseOptions {
   readonly channel: Channel;
   readonly judge?: JudgeProvider;
   readonly memory?: MemorySystem;
+  readonly eventTypes?: readonly string[];
   readonly intervalMs?: number;
   readonly cooldownMs?: number;
   readonly systemPrompt?: string;
@@ -35,7 +36,7 @@ const MAX_OTHER_EVENTS = 20;
 const MAX_EVENT_DATA_CHARS = 200;
 const SPEAK_THRESHOLD = 0.65;
 const PET_PULSE_SOURCE = 'kero-pulse';
-const PET_IGNORED_PREFIXES = ['pulse.', 'agent.', 'tool.', 'memory.', 'task.', 'approval.', 'info.'];
+const DEFAULT_PET_EVENTS = ['window.focused', 'user.idle', 'user.active'] as const;
 const DEFAULT_PROMPT = [
   '你是 Kero。现在是你主动检查用户最近活动的时间。',
   '只有确有值得简短提一句的内容时，直接输出那一句话（中文，口语，简短）。',
@@ -147,12 +148,13 @@ function formatObservation(summary: ActivitySummary, timeText: string): string |
 /** 桌宠业务层 Pulse：默默向底座沉淀活动观察，并在拐点时经哨兵门决定是否主动搭话。 */
 export function createPetPulse(options: PetPulseOptions): Pulse {
   const systemPrompt = options.systemPrompt ?? DEFAULT_PROMPT;
+  const allowedEvents = new Set<string>(options.eventTypes ?? DEFAULT_PET_EVENTS);
 
   return new Pulse({
     bus: options.bus,
+    channel: options.channel,
     source: PET_PULSE_SOURCE,
-    filter: (event) =>
-      event.type !== 'user.said' && !PET_IGNORED_PREFIXES.some((prefix) => event.type.startsWith(prefix)),
+    filter: (event) => allowedEvents.has(event.type),
     ...(options.intervalMs !== undefined ? { intervalMs: options.intervalMs } : {}),
     ...(options.cooldownMs !== undefined ? { cooldownMs: options.cooldownMs } : {}),
     onBatch: async ({ events, now, latestEventId }) => {
@@ -208,15 +210,7 @@ export function createPetPulse(options: PetPulseOptions): Pulse {
       const reply = (await options.model.chat(messages)).content.trim();
       if (!reply || /^SKIP\b/i.test(reply)) return { acted: false };
 
-      await options.bus.emit({
-        type: 'agent.replied',
-        source: PET_PULSE_SOURCE,
-        ts: now,
-        cause: latestEventId,
-        data: { text: reply },
-      });
-      await options.channel.send(reply);
-      return { acted: true };
+      return { acted: true, reply };
     },
   });
 }

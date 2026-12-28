@@ -7,7 +7,7 @@ export {
   type IngestResult, type RawInfoItem, type RawStoryCluster, type SourceFetchError, type StoryEvaluation,
 } from './types.ts';
 export {
-  DEFAULT_INFO_PROFILE_MD, MAX_INFO_PROFILE_BYTES, formatProfileContext,
+  DEFAULT_INFO_PROFILE_MD, INFO_PROFILE_DOC, MAX_INFO_PROFILE_BYTES, formatProfileContext,
   hasActiveProfileInterests, loadInfoProfile, parseInfoProfileMarkdown, saveInfoProfile, serializeInfoProfileMarkdown,
 } from './profile.ts';
 export { canonicalizeUrl, fetchSource, ingestSources, isValidGithubRepo, makeItemId, parseFeedXml, toSafeHttpUrl, type FetchLike, type IngestOptions } from './ingest.ts';

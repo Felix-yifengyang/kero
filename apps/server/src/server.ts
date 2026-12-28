@@ -1,24 +1,18 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import postgres from 'postgres';
-import { Agent, ContextManager, EventBus, MemorySystem, TaskScheduler } from '@kero/core';
+import { Agent, ContextManager, DocStore, EventBus, MemorySystem, TaskScheduler } from '@kero/core';
 import type { Channel, EventQuery, JudgeProvider, KeroEvent, ModelProvider, NewEvent } from '@kero/shared';
 import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
 import { createQueryTool } from './extensions/query.ts';
 import { createScheduleTool } from './extensions/schedule.ts';
 import { createSearchTool, type SearchProvider } from './extensions/search.ts';
-import {
-  createInfoController,
-  INFO_BRIEFING_SOURCE,
-  INFO_EVENTS,
-  INFO_PULSE_SOURCE,
-  type InfoController,
-} from './info/index.ts';
+import { createInfoController } from './info/index.ts';
 import { createJevJudge } from './jev.ts';
+import type { ServerModule } from './module.ts';
 import { createPetPulse } from './pet-pulse.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
 import { createTavilySearch } from './tavily.ts';
@@ -166,7 +160,8 @@ function toPublicMessage(event: KeroEvent): PublicMessage | undefined {
   if (typeof text !== 'string') return undefined;
   if (event.type === 'user.said') return { id: event.id, ts: event.ts, role: 'user', text };
   if (event.type === 'agent.replied') {
-    const isPulse = event.source === 'kero-pulse' || event.source === INFO_PULSE_SOURCE;
+    const via = (event.data as Record<string, unknown>)['via'];
+    const isPulse = via === 'pulse' || event.source === 'kero-pulse';
     return { id: event.id, ts: event.ts, role: isPulse ? 'pulse' : 'assistant', text };
   }
   return undefined;
@@ -296,11 +291,11 @@ interface ServerDeps {
   readonly emitSse: (event: string, data: unknown) => void;
   readonly token: string | undefined;
   readonly corsOrigins: readonly string[];
-  readonly dataDir: string;
+  readonly docs: DocStore;
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
   readonly getPulse: () => boolean;
   readonly setPulse: (enabled: boolean) => void;
-  readonly info: InfoController;
+  readonly modules: readonly ServerModule[];
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse, d: ServerDeps): Promise<void> {
@@ -315,31 +310,28 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
   const approvalMatch = /^\/approvals\/([^/]+)$/.exec(url.pathname);
   const taskCancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(url.pathname);
   const fileMatch = /^\/files\/([^/]+)$/.exec(url.pathname);
-  if (!KNOWN_PATHS.has(url.pathname) && !d.info.matches(url.pathname) && !approvalMatch && !taskCancelMatch && !fileMatch) {
+  const matchedModule = d.modules.find((m) => m.matches(url.pathname));
+  if (!KNOWN_PATHS.has(url.pathname) && !matchedModule && !approvalMatch && !taskCancelMatch && !fileMatch) {
     return sendJson(res, 404, { error: 'Not Found' });
   }
   if (!checkAuth(req, d.token)) return sendJson(res, 401, { error: 'Unauthorized' });
 
-  if (await d.info.handleRequest(req, res, url, method, { readObject, sendJson })) return;
+  if (matchedModule && (await matchedModule.handleRequest(req, res, url, method, { readObject, sendJson }))) return;
 
   if (fileMatch) {
     const name = decodeURIComponent(fileMatch[1]!);
-    if (!EDITABLE_FILES.has(name)) return sendJson(res, 404, { error: 'File Not Found' });
-    const target = resolve(d.dataDir, name);
+    if (!EDITABLE_FILES.has(name) || !d.docs.has(name)) return sendJson(res, 404, { error: 'File Not Found' });
     if (method === 'GET') {
-      let content = '';
-      try {
-        content = await readFile(target, 'utf8');
-      } catch (err: unknown) {
-        if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
-      }
-      return sendJson(res, 200, { name, content });
+      return sendJson(res, 200, { name, content: await d.docs.read(name) });
     }
     if (method === 'PUT') {
       const content = (await readObject(req))['content'];
       if (typeof content !== 'string') throw new HttpError(400, 'content 必须是字符串');
-      await mkdir(d.dataDir, { recursive: true });
-      await writeFile(target, content, 'utf8');
+      try {
+        await d.docs.write(name, content);
+      } catch (err: unknown) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
       return sendJson(res, 200, { ok: true, name });
     }
     return sendJson(res, 405, { error: 'Method Not Allowed' });
@@ -479,9 +471,10 @@ async function main(): Promise<void> {
   ];
   const eventChannel: Channel = { name: 'sse', async send() {} };
 
+  const docs = new DocStore({ dataDir, allowed: ['MEMORY.md', 'SOUL.md', 'RULES.md'] });
   const [jevKey, jevBase, jevModel] = [env('JEV_API_KEY'), env('JEV_BASE_URL'), env('JEV_MODEL')];
   const judge = jevKey && jevBase && jevModel ? createJevJudge({ apiKey: jevKey, baseUrl: jevBase, model: jevModel }) : undefined;
-  const memory = judge ? new MemorySystem({ bus, judge, filePath: resolve(dataDir, 'MEMORY.md') }) : undefined;
+  const memory = judge ? new MemorySystem({ bus, judge, filePath: docs.resolvePath('MEMORY.md') }) : undefined;
   if (!memory) console.log('[kero-server] memory disabled (missing JEV_API_KEY/JEV_BASE_URL/JEV_MODEL)');
 
   const clients = new Set<ServerResponse>();
@@ -489,9 +482,6 @@ async function main(): Promise<void> {
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of clients) c.write(frame);
   };
-  const protectedFiles = new Set(
-    ['SOUL.md', 'RULES.md', 'MEMORY.md'].map((f) => resolve(dataDir, f).toLowerCase()),
-  );
   const approvals = new ApprovalQueue({
     onEvent: (event) => {
       emitSse('approval', event);
@@ -513,14 +503,19 @@ async function main(): Promise<void> {
     }
     if (call.name === 'write' || call.name === 'edit') {
       const rawPath = call.args['path'];
-      if (typeof rawPath === 'string' && protectedFiles.has(resolve(dataDir, rawPath).toLowerCase())) {
+      if (typeof rawPath === 'string' && docs.isProtectedPath(resolve(dataDir, rawPath))) {
         return approvals.request(call, tool);
       }
     }
     return 'allow' as const;
   };
 
-  const context = new ContextManager({ bus, model, profileFiles: [resolve(dataDir, 'SOUL.md'), resolve(dataDir, 'RULES.md')], ...(memory ? { memory } : {}) });
+  const context = new ContextManager({
+    bus,
+    model,
+    profileFiles: [docs.resolvePath('SOUL.md'), docs.resolvePath('RULES.md')],
+    ...(memory ? { memory } : {}),
+  });
   const agent = new Agent({ bus, model, channel: eventChannel, tools, context, beforeToolCall, ...(memory ? { memory } : {}) });
   agentRef = agent;
   await tasks.start();
@@ -531,15 +526,20 @@ async function main(): Promise<void> {
     ...(judge ? { judge } : {}),
     ...(memory ? { memory } : {}),
   });
-  const info = createInfoController({
-    bus,
-    model,
-    channel: eventChannel,
-    dataDir,
-    memoryFilePath: resolve(dataDir, 'MEMORY.md'),
-    ...(judge ? { judge } : {}),
-    ...(memory ? { memory } : {}),
-  });
+  const githubToken = env('GITHUB_TOKEN');
+  const modules: ServerModule[] = [
+    createInfoController({
+      bus,
+      model,
+      channel: eventChannel,
+      docs,
+      emitSse,
+      memoryFilePath: docs.resolvePath('MEMORY.md'),
+      ...(githubToken ? { githubToken } : {}),
+      ...(judge ? { judge } : {}),
+      ...(memory ? { memory } : {}),
+    }),
+  ];
 
   const broadcast = (event: KeroEvent) => {
     const msg = toPublicMessage(event);
@@ -548,14 +548,8 @@ async function main(): Promise<void> {
     for (const c of clients) c.write(frame);
   };
   bus.on('agent.replied', broadcast);
-  bus.on(INFO_EVENTS.briefing, (event) => {
-    if (event.source === INFO_BRIEFING_SOURCE || event.source === INFO_PULSE_SOURCE) {
-      emitSse('briefing', event.data);
-    }
-  });
   const pingTimer = setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25_000);
 
-  let pulseEnabled = false;
   const deps: ServerDeps = {
     bus,
     agent,
@@ -565,11 +559,11 @@ async function main(): Promise<void> {
     emitSse,
     token: env('KERO_TOKEN'),
     corsOrigins,
-    dataDir,
+    docs,
     checkHealth: createHealthChecker(sql, model, judge, searchProvider),
-    getPulse: () => pulseEnabled,
-    setPulse: (on) => { pulseEnabled = on; if (on) pulse.start(); else pulse.stop(); },
-    info,
+    getPulse: () => pulse.isEnabled,
+    setPulse: (on) => { if (on) pulse.start(); else pulse.stop(); },
+    modules,
   };
 
   const server = createServer((req, res) => {
@@ -591,7 +585,7 @@ async function main(): Promise<void> {
     approvals.clear();
     tasks.stop();
     pulse.stop();
-    info.stop();
+    for (const m of modules) m.stop();
     for (const c of clients) c.end();
     clients.clear();
     server.close(() => void sql.end({ timeout: 3 }).finally(() => process.exit(0)));

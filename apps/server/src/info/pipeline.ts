@@ -163,64 +163,36 @@ export async function evaluateStories(clusters: readonly RawStoryCluster[], deps
     else pending.push(c);
   }
 
-  if (deps.judge) {
-    const evals = await mapPool(pending, cfg?.scoreConcurrency ?? 4, async (c) => {
-      try {
-        const state = {
-          headline: c.headline, sources: c.independentSources.length,
-          summaries: c.items.slice(0, 2).map((i) => i.summary).filter(Boolean),
-          ...(profileText ? { profile: profileText } : {}), ...(memoryText ? { memory: memoryText } : {}),
-        };
-        const ans = await deps.judge!.judge(state, {
-          spam: { type: 'noul', instructions: '是否为广告、纯水帖或无实质内容的标题党？' },
-          quality: { type: 'noul', instructions: '客观评估实质份量、信息增量与证据强度（严禁因大厂/名校/融资/术语给高分）。' },
-          ...(hasSignal ? {
-            fit: { type: 'noul', instructions: '对照用户偏好(profile)与记忆(memory)，该事件与用户兴趣/关注标签的匹配程度？' },
-            blocked: { type: 'noul', instructions: '该事件是否命中用户的屏蔽/不看雷区？' },
-          } : {}),
-        });
-        const r = (k: string) => { const a = ans[k]; return a?.type === 'noul' && Number.isFinite(a.noul) ? Math.min(1, Math.max(0, a.noul)) : 0; };
-        return buildEval(c, hasSignal, {
-          isSpam: r('spam') >= 0.7, blocked: hasSignal && r('blocked') >= 0.65,
-          fitScore: hasSignal ? r('fit') * 10 : 0, objectiveScore: r('quality') * 10,
-          fitReason: hasSignal ? '匹配个人偏好与记忆' : '', objectiveReason: '行业客观价值评估',
-        });
-      } catch {
-        return buildEval(c, hasSignal, { isSpam: false, blocked: false, fitScore: 0, objectiveScore: 0, fitReason: '', objectiveReason: '评估失败' });
-      }
-    });
-    for (const e of evals) results.set(e.cluster.storyId, e);
-  } else {
-    const chunks: RawStoryCluster[][] = [];
-    for (let i = 0; i < pending.length; i += 15) chunks.push(pending.slice(i, i + 15));
-    const sys = [
-      '你是严格的情报评估器，按 JSON 返回 {"evaluations":[{"storyId","isSpam","blocked","fitScore","objectiveScore","fitReason","objectiveReason"}]}。',
-      'objectiveScore(0-10)只看实质份量/信息增量/证据强度，禁止因大厂/名校/融资/术语加分；fitScore(0-10)对照用户偏好与记忆打分（无偏好时填0）。理由各不超过25字。',
-      cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '',
-      profileText ? `用户偏好：\n${profileText}` : '', memoryText ? `长期记忆：\n${memoryText}` : '',
-    ].filter(Boolean).join('\n');
+  const chunks: RawStoryCluster[][] = [];
+  for (let i = 0; i < pending.length; i += 15) chunks.push(pending.slice(i, i + 15));
+  const sys = [
+    '你是严格的情报评估器，按 JSON 返回 {"evaluations":[{"storyId","isSpam","blocked","fitScore","objectiveScore","fitReason","objectiveReason"}]}。',
+    'objectiveScore(0-10)只看实质份量/信息增量/证据强度，禁止因大厂/名校/融资/术语加分；fitScore(0-10)对照用户偏好与记忆打分（无偏好时填0）。理由各不超过25字。',
+    cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '',
+    profileText ? `用户偏好：\n${profileText}` : '', memoryText ? `长期记忆：\n${memoryText}` : '',
+  ].filter(Boolean).join('\n');
 
-    await mapPool(chunks, cfg?.scoreConcurrency ?? 4, async (chunk) => {
-      const payload = chunk.map((c) => ({ storyId: c.storyId, headline: c.headline, sources: c.independentSources.length, summary: c.items[0]?.summary?.slice(0, 240) }));
-      try {
-        const res = await deps.model.chat([{ role: 'system', content: sys }, { role: 'user', content: JSON.stringify(payload) }], { json: true, temperature: 0.2 });
-        const list = parseJson(res.content)?.['evaluations'];
-        const byId = new Map<string, Record<string, unknown>>();
-        if (Array.isArray(list)) for (const x of list) if (typeof x === 'object' && x !== null && typeof (x as Record<string, unknown>)['storyId'] === 'string') byId.set(String((x as Record<string, unknown>)['storyId']), x as Record<string, unknown>);
-        for (const c of chunk) {
-          const rec = byId.get(c.storyId);
-          results.set(c.storyId, buildEval(c, hasSignal, {
-            isSpam: rec?.['isSpam'] === true, blocked: rec?.['blocked'] === true,
-            fitScore: toScore(rec?.['fitScore']), objectiveScore: toScore(rec?.['objectiveScore']),
-            fitReason: typeof rec?.['fitReason'] === 'string' ? rec['fitReason'].trim() : '',
-            objectiveReason: typeof rec?.['objectiveReason'] === 'string' ? rec['objectiveReason'].trim() : '',
-          }));
-        }
-      } catch {
-        for (const c of chunk) results.set(c.storyId, buildEval(c, hasSignal, { isSpam: false, blocked: false, fitScore: 0, objectiveScore: 0, fitReason: '', objectiveReason: '评估失败' }));
+  await mapPool(chunks, cfg?.scoreConcurrency ?? 4, async (chunk) => {
+    const payload = chunk.map((c) => ({ storyId: c.storyId, headline: c.headline, sources: c.independentSources.length, summary: c.items[0]?.summary?.slice(0, 240) }));
+    try {
+      const res = await deps.model.chat([{ role: 'system', content: sys }, { role: 'user', content: JSON.stringify(payload) }], { json: true, temperature: 0.2 });
+      const list = parseJson(res.content)?.['evaluations'];
+      const byId = new Map<string, Record<string, unknown>>();
+      if (Array.isArray(list)) for (const x of list) if (typeof x === 'object' && x !== null && typeof (x as Record<string, unknown>)['storyId'] === 'string') byId.set(String((x as Record<string, unknown>)['storyId']), x as Record<string, unknown>);
+      for (const c of chunk) {
+        const rec = byId.get(c.storyId);
+        results.set(c.storyId, buildEval(c, hasSignal, {
+          isSpam: rec?.['isSpam'] === true, blocked: rec?.['blocked'] === true,
+          fitScore: toScore(rec?.['fitScore']), objectiveScore: toScore(rec?.['objectiveScore']),
+          fitReason: typeof rec?.['fitReason'] === 'string' ? rec['fitReason'].trim() : '',
+          objectiveReason: typeof rec?.['objectiveReason'] === 'string' ? rec['objectiveReason'].trim() : '',
+        }));
       }
-    });
-  }
+    } catch (err: unknown) {
+      console.error('[kero-info] evaluate error:', err instanceof Error ? err.message : String(err));
+      for (const c of chunk) results.set(c.storyId, buildEval(c, hasSignal, { isSpam: false, blocked: false, fitScore: 0, objectiveScore: 0, fitReason: '', objectiveReason: '评估失败' }));
+    }
+  });
   return clusters.map((c) => results.get(c.storyId)!);
 }
 
@@ -278,7 +250,8 @@ export async function writeBriefingEntries(selected: readonly SelectedStoryForWr
         reason: typeof p['reason'] === 'string' && p['reason'].trim() ? p['reason'].trim() : fallback.reason,
         tags: tags.length ? tags : fallback.tags,
       };
-    } catch {
+    } catch (err: unknown) {
+      console.error('[kero-info] write error:', err instanceof Error ? err.message : String(err));
       return fallback;
     }
   });

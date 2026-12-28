@@ -54,6 +54,20 @@ function checkFile(file: string): void {
       });
     }
 
+    // 2b. 数据只由框里写入：禁止在 packages/core 与核心文件工具之外调用写文件 API
+    if (
+      !rel.startsWith('packages/core/') &&
+      !rel.startsWith('apps/server/src/tools/') &&
+      !/^\s*\/\//.test(lineText) &&
+      /\b(?:writeFile|writeFileSync|appendFile|appendFileSync)\b/.test(lineText)
+    ) {
+      violations.push({
+        file: rel,
+        line,
+        message: '数据只由框里写入：禁止在框外直接写文件，请通过 @kero/core 的 EventBus 或 DocStore 写入。',
+      });
+    }
+
     // 3. 检查 import / export from 语句
     const match = /^\s*(?:import|export)\s+(?:type\s+)?(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/.exec(lineText);
     if (!match) return;
@@ -98,6 +112,25 @@ function checkImport(rel: string, file: string, line: number, spec: string): voi
       message: `core 禁止引入第三方包或厂商 SDK（"${spec}"）。请在 @kero/shared 定义接口，由 apps/server 实现并注入。`,
     });
     return;
+  }
+
+  // 规则 C：packages/client 保持通用，禁止依赖 @kero/core 或越界引用 apps/*
+  if (rel.startsWith('packages/client/')) {
+    if (isRelative && !targetRel.startsWith('packages/client/')) {
+      violations.push({
+        file: rel,
+        line,
+        message: `client 禁止跨包相对引用（"${spec}"）。`,
+      });
+      return;
+    }
+    if (spec === '@kero/core') {
+      violations.push({
+        file: rel,
+        line,
+        message: 'client 禁止直接依赖 @kero/core。',
+      });
+    }
   }
 }
 

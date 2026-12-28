@@ -1,4 +1,4 @@
-import type { KeroEvent } from '@kero/shared';
+import type { Channel, KeroEvent } from '@kero/shared';
 import type { EventBus } from './event-bus.ts';
 
 export interface PulseContext {
@@ -10,6 +10,7 @@ export interface PulseContext {
 
 export interface PulseHandleResult {
   readonly acted: boolean;
+  readonly reply?: string;
   readonly meta?: Record<string, unknown>;
 }
 
@@ -20,6 +21,8 @@ export type PulseHandler = (
 export interface PulseOptions {
   readonly bus: EventBus;
   readonly onBatch: PulseHandler;
+  readonly channel?: Channel;
+  readonly beforeTick?: (now: number) => Promise<void> | void;
   readonly source?: string;
   readonly filter?: (event: KeroEvent) => boolean;
   readonly intervalMs?: number;
@@ -43,10 +46,12 @@ function readPulseMeta(event: KeroEvent): { acted: boolean; cursorTs: number } |
   return { acted: rawActed, cursorTs };
 }
 
-/** 底座增量巡检器：定时醒来、防重入、游标增量拉取外部事件、冷却控制，把批次交给业务处理器。 */
+/** 底座增量巡检器：定时醒来、防重入、游标增量拉取外部事件、冷却控制，把批次交给业务处理器并统一落库推送回复。 */
 export class Pulse {
   private readonly bus: EventBus;
   private readonly onBatch: PulseHandler;
+  private readonly channel: Channel | undefined;
+  private readonly beforeTick: ((now: number) => Promise<void> | void) | undefined;
   private readonly source: string;
   private readonly filter: (event: KeroEvent) => boolean;
   private readonly intervalMs: number;
@@ -58,10 +63,20 @@ export class Pulse {
   constructor(options: PulseOptions) {
     this.bus = options.bus;
     this.onBatch = options.onBatch;
+    this.channel = options.channel;
+    this.beforeTick = options.beforeTick;
     this.source = options.source ?? DEFAULT_SOURCE;
     this.filter = options.filter ?? defaultFilter;
     this.intervalMs = options.intervalMs ?? 10 * 60_000;
     this.cooldownMs = options.cooldownMs ?? 10 * 60_000;
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  get isEnabled(): boolean {
+    return this.timer !== undefined;
   }
 
   start(): void {
@@ -98,6 +113,10 @@ export class Pulse {
         if (meta.acted && now - run.ts < this.cooldownMs) return false;
       }
 
+      if (this.beforeTick) {
+        await this.beforeTick(now);
+      }
+
       const since = lastCursorTs !== undefined ? lastCursorTs + 1 : (this.startedAt ?? now);
       const candidates = await this.bus.query({ since, order: 'asc' });
       const fresh = candidates.filter(this.filter);
@@ -111,6 +130,18 @@ export class Pulse {
         latestEventId: last.id,
       });
       const acted = result?.acted === true;
+      const reply = result?.reply?.trim();
+
+      if (acted && reply) {
+        await this.bus.emit({
+          type: 'agent.replied',
+          source: this.source,
+          ts: now,
+          cause: last.id,
+          data: { text: reply, via: 'pulse' },
+        });
+        if (this.channel) await this.channel.send(reply);
+      }
 
       await this.bus.emit({
         type: PULSE_RAN,
