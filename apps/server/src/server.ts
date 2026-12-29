@@ -9,13 +9,12 @@ import { ApprovalQueue } from './approvals.ts';
 import { createDeepSeekModel } from './deepseek.ts';
 import { createQueryTool } from './extensions/query.ts';
 import { createScheduleTool } from './extensions/schedule.ts';
-import { createSearchTool, type SearchProvider } from './extensions/search.ts';
+import { createSearchTool } from './extensions/search.ts';
 import { createInfoController } from './info/index.ts';
 import { createJevJudge } from './jev.ts';
 import type { ServerModule } from './module.ts';
-import { createPetPulse } from './pet-pulse.ts';
+import { createPetController } from './pet/index.ts';
 import { initEventsTable, PostgresEventStore } from './postgres-event-store.ts';
-import { createTavilySearch } from './tavily.ts';
 import { createBashTool } from './tools/bash.ts';
 import { createEditTool } from './tools/edit.ts';
 import { createReadTool } from './tools/read.ts';
@@ -25,7 +24,7 @@ const ROOT_DIR = resolve(import.meta.dirname, '../../..');
 const MAX_BODY_BYTES = 64 * 1024;
 const HEALTH_CACHE_MS = 30_000;
 const HEALTH_TIMEOUT_MS = 5_000;
-const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/pulse', '/pulse/trigger', '/approvals', '/tasks']);
+const KNOWN_PATHS = new Set(['/events', '/messages', '/chat', '/stream', '/approvals', '/tasks']);
 const EDITABLE_FILES = new Set(['MEMORY.md', 'SOUL.md', 'RULES.md']);
 
 class HttpError extends Error {
@@ -215,7 +214,6 @@ interface HealthReport {
   readonly db: ProbeResult;
   readonly llm: ProbeResult;
   readonly judge: ProbeResult;
-  readonly search: ProbeResult;
 }
 
 async function runProbe(fn: () => Promise<unknown>, name?: string): Promise<ProbeResult> {
@@ -245,7 +243,6 @@ function createHealthChecker(
   sql: ReturnType<typeof postgres>,
   model: ModelProvider,
   judge: JudgeProvider | undefined,
-  search: SearchProvider | undefined,
 ): (fresh: boolean) => Promise<HealthReport> {
   let cached: { at: number; report: HealthReport } | null = null;
   let inflight: Promise<HealthReport> | null = null;
@@ -257,7 +254,7 @@ function createHealthChecker(
     if (inflight) return inflight;
 
     inflight = (async () => {
-      const [db, llm, judgeRes, searchRes] = await Promise.all([
+      const [db, llm, judgeRes] = await Promise.all([
         runProbe(() => sql`SELECT 1`),
         runProbe(() => model.chat([{ role: 'user', content: 'ping' }], { maxTokens: 1 }), model.name),
         judge
@@ -266,12 +263,9 @@ function createHealthChecker(
               judge.name,
             )
           : Promise.resolve<ProbeResult>({ ok: false, enabled: false }),
-        search
-          ? runProbe(() => search.search('ping', 1), search.name)
-          : Promise.resolve<ProbeResult>({ ok: false, enabled: false }),
       ]);
-      const ok = db.ok && llm.ok && (judge ? judgeRes.ok : true) && (search ? searchRes.ok : true);
-      const report: HealthReport = { ok, db, llm, judge: judgeRes, search: searchRes };
+      const ok = db.ok && llm.ok && (judge ? judgeRes.ok : true);
+      const report: HealthReport = { ok, db, llm, judge: judgeRes };
       cached = { at: Date.now(), report };
       return report;
     })().finally(() => {
@@ -293,9 +287,6 @@ interface ServerDeps {
   readonly corsOrigins: readonly string[];
   readonly docs: DocStore;
   readonly checkHealth: (fresh: boolean) => Promise<HealthReport>;
-  readonly getPulse: () => boolean;
-  readonly setPulse: (enabled: boolean) => void;
-  readonly triggerPulse: () => Promise<boolean>;
   readonly modules: readonly ServerModule[];
 }
 
@@ -403,20 +394,6 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, d: Serve
     });
     return sendJson(res, 200, { reply });
   }
-  if (url.pathname === '/pulse') {
-    if (method === 'GET') return sendJson(res, 200, { enabled: d.getPulse() });
-    if (method === 'POST') {
-      const enabled = (await readObject(req))['enabled'];
-      if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-      d.setPulse(enabled);
-      return sendJson(res, 200, { enabled: d.getPulse() });
-    }
-    return sendJson(res, 405, { error: 'Method Not Allowed' });
-  }
-  if (url.pathname === '/pulse/trigger') {
-    if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' });
-    return sendJson(res, 200, { ok: true, acted: await d.triggerPulse() });
-  }
 
   if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' });
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
@@ -459,12 +436,6 @@ async function main(): Promise<void> {
       );
     },
   });
-  const [tavilyKey, tavilyBase] = [env('TAVILY_API_KEY'), env('TAVILY_BASE_URL')];
-  const searchProvider =
-    tavilyKey && tavilyBase ? createTavilySearch({ apiKey: tavilyKey, baseUrl: tavilyBase }) : undefined;
-  if (!searchProvider) {
-    console.log('[kero-server] keyword search disabled (missing TAVILY_API_KEY/TAVILY_BASE_URL)');
-  }
   const tools = [
     createReadTool(dataDir),
     createWriteTool(dataDir),
@@ -472,7 +443,7 @@ async function main(): Promise<void> {
     createBashTool(dataDir),
     createQueryTool(bus),
     createScheduleTool(tasks),
-    createSearchTool(searchProvider),
+    createSearchTool(),
   ];
   const eventChannel: Channel = { name: 'sse', async send() {} };
 
@@ -524,25 +495,21 @@ async function main(): Promise<void> {
   const agent = new Agent({ bus, model, channel: eventChannel, tools, context, beforeToolCall, ...(memory ? { memory } : {}) });
   agentRef = agent;
   await tasks.start();
-  const pulse = createPetPulse({
-    bus,
-    model,
-    channel: eventChannel,
-    context,
-    ...(memory ? { memory } : {}),
-  });
-  pulse.start();
-  const githubToken = env('GITHUB_TOKEN');
   const modules: ServerModule[] = [
-    createInfoController({
+    createPetController({
       bus,
       model,
       channel: eventChannel,
+      context,
+      emitSse,
+      ...(memory ? { memory } : {}),
+    }),
+    createInfoController({
+      bus,
+      model,
       docs,
       emitSse,
       memoryFilePath: docs.resolvePath('MEMORY.md'),
-      ...(githubToken ? { githubToken } : {}),
-      ...(judge ? { judge } : {}),
       ...(memory ? { memory } : {}),
     }),
   ];
@@ -566,14 +533,7 @@ async function main(): Promise<void> {
     token: env('KERO_TOKEN'),
     corsOrigins,
     docs,
-    checkHealth: createHealthChecker(sql, model, judge, searchProvider),
-    getPulse: () => pulse.isEnabled,
-    setPulse: (on) => {
-      if (on) pulse.start();
-      else pulse.stop();
-      emitSse('pulse', { enabled: pulse.isEnabled });
-    },
-    triggerPulse: () => pulse.runOnce(),
+    checkHealth: createHealthChecker(sql, model, judge),
     modules,
   };
 
@@ -595,7 +555,6 @@ async function main(): Promise<void> {
     clearInterval(pingTimer);
     approvals.clear();
     tasks.stop();
-    pulse.stop();
     for (const m of modules) m.stop();
     for (const c of clients) c.end();
     clients.clear();

@@ -1,19 +1,26 @@
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type ChatMessageItem, type ClientSettings, DEFAULT_SERVER_URL as FALLBACK_URL, formatTime, KeroApi, loadClientSettings, mergeMessages, type PendingApproval, saveClientSettings } from '@kero/client';
 import { DebugDrawer, type DebugTab } from './DebugDrawer.tsx';
+import { createInfoApi, isInfoBriefing, type InfoBriefingItem } from './info/api.ts';
+import { InfoView } from './info/InfoView.tsx';
 
 const DEFAULT_SERVER_URL = (import.meta.env.VITE_KERO_SERVER_URL?.trim() || FALLBACK_URL).replace(/\/$/, '');
 
 type ConnStatus = 'connecting' | 'online' | 'offline' | 'auth';
+type ViewTab = 'chat' | 'info';
 
 const PAGE_SIZE = 6;
+const sortBriefings = (xs: readonly InfoBriefingItem[]) => [...new Map(xs.map((b) => [b.id, b])).values()].sort((a, b) => b.generatedAt - a.generatedAt);
 
 export function App() {
   const [settings, setSettings] = useState<ClientSettings>(() => loadClientSettings(DEFAULT_SERVER_URL));
+  const [view, setView] = useState<ViewTab>('chat');
   const [panel, setPanel] = useState<DebugTab | null>(null);
   const api = useMemo(() => new KeroApi({ serverUrl: settings.serverUrl, token: settings.token }), [settings]);
+  const infoApi = useMemo(() => createInfoApi(api), [api]);
 
   const [items, setItems] = useState<ChatMessageItem[]>([]);
+  const [briefings, setBriefings] = useState<readonly InfoBriefingItem[]>([]);
   const [streaming, setStreaming] = useState<{ id: string; text: string; tool?: string } | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null);
@@ -79,13 +86,14 @@ export function App() {
     setStatus('connecting');
     setError(null);
 
-    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse(), api.fetchApprovals()]).then(([page, enabled, pending]) => {
+    Promise.all([api.fetchMessages(PAGE_SIZE), api.getPulse(), api.fetchApprovals(), infoApi.fetchBriefings(20).catch(() => [])]).then(([page, enabled, pending, bs]) => {
       if (!active) return;
       cursorTs.current = page.nextCursor;
       hasMoreRef.current = page.hasMore;
       setHasMore(page.hasMore);
       setPulseEnabled(enabled);
       setApprovals([...pending]);
+      setBriefings(sortBriefings(bs));
       mergeItems(page.messages);
     }).catch((err) => { if (active) fail(err); });
 
@@ -124,9 +132,13 @@ export function App() {
           });
         },
         onEvent: (name, data) => {
-          if (!active || name !== 'pulse' || typeof data !== 'object' || data === null) return;
-          const enabled = (data as { enabled?: unknown }).enabled;
-          if (typeof enabled === 'boolean') setPulseEnabled(enabled);
+          if (!active) return;
+          if (name === 'pulse' && typeof data === 'object' && data !== null) {
+            const enabled = (data as { enabled?: unknown }).enabled;
+            if (typeof enabled === 'boolean') setPulseEnabled(enabled);
+          } else if (name === 'briefing' && isInfoBriefing(data)) {
+            setBriefings((prev) => sortBriefings([data, ...prev]));
+          }
         },
       },
       {
@@ -139,7 +151,7 @@ export function App() {
     );
 
     return () => { active = false; ctrl.abort(); };
-  }, [api, fail, mergeItems]);
+  }, [api, infoApi, fail, mergeItems]);
 
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -174,16 +186,16 @@ export function App() {
     setError(null);
   };
 
-  const submitChat = async () => {
-    const text = input.trim();
+  const submitChat = async (override?: string) => {
+    const text = (override ?? input).trim();
     if (!text || sending) return;
     stickBottom.current = true;
-    setInput('');
+    if (override === undefined) setInput('');
     setSending(true);
     setError(null);
     mergeItems([{ id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ts: Date.now(), role: 'user', text }]);
     try {
-      const reply = await api.sendChat(text);
+      const reply = await api.sendChat(text, 'web');
       if (statusRef.current !== 'online') mergeItems([{ id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, ts: Date.now(), role: 'assistant', text: reply }]);
     } catch (err) {
       setStreaming(null);
@@ -199,9 +211,23 @@ export function App() {
   return (
     <div className="flex h-full flex-col bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <header className="flex shrink-0 items-center justify-between border-b border-zinc-200 px-4 py-2.5 dark:border-zinc-800">
-        <div className="flex items-center gap-2">
-          <span className={`h-2 w-2 rounded-full ${dot}`} />
-          <span className="text-sm font-medium tracking-tight">Kero</span>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span className={`h-2 w-2 rounded-full ${dot}`} />
+            <span className="text-sm font-medium tracking-tight">Kero</span>
+          </div>
+          <nav className="flex gap-1">
+            {([['chat', '对话'], ['info', '情报']] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setView(id)}
+                className={`rounded-md px-2.5 py-1 text-xs transition ${view === id ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900' : 'text-zinc-500 hover:bg-zinc-200/70 dark:text-zinc-400 dark:hover:bg-zinc-800'}`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
         </div>
         <button
           type="button"
@@ -229,6 +255,16 @@ export function App() {
         />
       )}
 
+      {view === 'info' ? (
+        <InfoView
+          infoApi={infoApi}
+          briefings={briefings}
+          onBriefingAdded={(b) => setBriefings((prev) => sortBriefings([b, ...prev]))}
+          onAsk={(prompt) => { setView('chat'); void submitChat(prompt); }}
+          onError={fail}
+        />
+      ) : (
+      <>
       <main ref={listRef} onScroll={(e) => { const el = e.currentTarget; stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; if (el.scrollTop < 60 && hasMoreRef.current && !loadingRef.current) void loadOlder(); }} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto flex max-w-2xl flex-col gap-3">
           {hasMore && (
@@ -287,6 +323,8 @@ export function App() {
           <button type="button" disabled={sending || !input.trim()} onClick={() => void submitChat()} className="h-9 shrink-0 rounded-xl bg-zinc-900 px-4 text-sm text-white transition hover:bg-zinc-800 disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200">发送</button>
         </div>
       </footer>
+      </>
+      )}
     </div>
   );
 }

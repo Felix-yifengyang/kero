@@ -103,9 +103,8 @@ export function DebugDrawer({ api, tab, onTabChange, settings, defaultServerUrl,
           </div>
           <div className="flex items-center gap-2">
             {tab === 'general' && saved && <span className="text-[11px] text-emerald-600 dark:text-emerald-400">已保存</span>}
-            {tab === 'general'
-              ? <button type="button" disabled={!dirty} onClick={() => saveGeneral()} className="rounded-md bg-zinc-900 px-3 py-1 text-xs text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900">保存</button>
-              : <button type="button" disabled={busy} onClick={() => void loadDebug(true)} className={BTN}>{busy ? '刷新中…' : '刷新'}</button>}
+            {tab === 'general' && <button type="button" disabled={!dirty} onClick={() => saveGeneral()} className="rounded-md bg-zinc-900 px-3 py-1 text-xs text-white disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-900">保存</button>}
+            {tab === 'debug' && <button type="button" disabled={busy} onClick={() => void loadDebug(true)} className={BTN}>{busy ? '刷新中…' : '刷新'}</button>}
             <button type="button" onClick={onClose} className="rounded-md px-2 py-1 text-xs text-zinc-500 hover:bg-zinc-200/70 dark:hover:bg-zinc-800">关闭</button>
           </div>
         </div>
@@ -130,11 +129,10 @@ export function DebugDrawer({ api, tab, onTabChange, settings, defaultServerUrl,
         ) : (
           <div className="flex flex-col gap-3">
             {health && (
-              <div className="grid gap-1.5 sm:grid-cols-2">
+              <div className="grid gap-1.5 sm:grid-cols-3">
                 <ProbeRow label="DB" probe={health.db} />
                 <ProbeRow label="LLM" probe={health.llm} />
                 <ProbeRow label="Judge" probe={health.judge} />
-                <ProbeRow label="Search" probe={health.search} />
               </div>
             )}
             <div className="space-y-1.5 rounded-lg border border-zinc-200 bg-white p-2.5 dark:border-zinc-800 dark:bg-zinc-950">

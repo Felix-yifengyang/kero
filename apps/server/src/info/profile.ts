@@ -1,100 +1,64 @@
 import type { DocStore } from '@kero/core';
-import type { InfoProfile, InfoTagItem } from './types.ts';
+import { canonicalizeUrl, toSafeHttpUrl } from './ingest.ts';
+import type { InfoFeedItem, InfoProfile, InfoTopic } from './types.ts';
 
 export const INFO_PROFILE_DOC = 'INFO.md';
-export const MAX_INFO_PROFILE_BYTES = 32 * 1024;
-export const DEFAULT_INFO_PROFILE_MD = [
-  '# Info 偏好',
-  '',
-  '## 关注标签',
-  '',
-  '## 屏蔽 / 不看',
-  '',
-  '## 补充说明',
-  '',
-].join('\n');
+export const DEFAULT_MAX_AGE_DAYS = 1;
+export const DEFAULT_INFO_PROFILE_MD = '# Info 配置\n';
 
 const cleanLine = (s: string, max: number) => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max).trim();
-const cleanNotes = (s: string) =>
-  s.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').replace(/^([ \t]*)##(\s+)/gm, '$1###$2').trim().slice(0, 2000).trim();
-
-const classify = (h: string): 'tags' | 'blocked' | 'notes' | 'other' =>
-  /关注|标签|topics?|tags?/i.test(h) ? 'tags' : /屏蔽|不看|雷区|block|mute/i.test(h) ? 'blocked' : /补充|说明|备注|notes?/i.test(h) ? 'notes' : 'other';
+const isAgeHeading = (h: string) => /时效|天数|window|age|days?/i.test(h);
 
 export function parseInfoProfileMarkdown(markdown: string): InfoProfile {
-  const tags: InfoTagItem[] = [];
-  const blocked: string[] = [];
-  const seenTags = new Set<string>();
-  const seenBlocked = new Set<string>();
-  const noteLines: string[] = [];
-  let section: 'none' | 'tags' | 'blocked' | 'notes' | 'other' = 'none';
+  const topics: { name: string; feeds: InfoFeedItem[]; seen: Set<string> }[] = [];
+  const topicByName = new Map<string, { name: string; feeds: InfoFeedItem[]; seen: Set<string> }>();
+  let maxAgeDays = DEFAULT_MAX_AGE_DAYS;
+  let section: 'none' | 'age' | 'topic' = 'none';
+  let current: { name: string; feeds: InfoFeedItem[]; seen: Set<string> } | null = null;
 
   for (const line of markdown.split(/\r?\n/)) {
     const trimmed = line.trim();
     const h = /^##\s+(.+)$/.exec(trimmed)?.[1];
     if (h) {
-      const next = classify(h);
-      if (section === 'notes' && next === 'other') { noteLines.push(line); continue; }
-      section = next;
+      if (isAgeHeading(h)) { section = 'age'; current = null; }
+      else {
+        const name = cleanLine(h, 40);
+        if (!name) { section = 'none'; current = null; continue; }
+        const key = name.toLowerCase();
+        let t = topicByName.get(key);
+        if (!t) { t = { name, feeds: [], seen: new Set() }; topicByName.set(key, t); topics.push(t); }
+        current = t;
+        section = 'topic';
+      }
       continue;
     }
-    if (section === 'notes') { noteLines.push(line); continue; }
     if (!trimmed) continue;
-    if (section === 'tags') {
+    if (section === 'age') {
+      const m = /(\d+)/.exec(trimmed);
+      if (m) maxAgeDays = Math.min(365, Math.max(0, Number(m[1])));
+    } else if (section === 'topic' && current) {
       const cb = /^[-*]\s+\[([ xX])\]\s+(.+)$/.exec(trimmed);
-      const raw = cb?.[2] ?? /^[-*]\s+(.+)$/.exec(trimmed)?.[1];
-      const name = raw ? cleanLine(raw, 40) : '';
-      if (name && !seenTags.has(name.toLowerCase())) {
-        seenTags.add(name.toLowerCase());
-        tags.push({ name, enabled: cb ? cb[1]!.toLowerCase() === 'x' : true });
-      }
-    } else if (section === 'blocked' && !/^[-*]\s+\[\s\]\s+/.test(trimmed)) {
-      const raw = /^[-*]\s+(?:\[[xX]\]\s+)?(.+)$/.exec(trimmed)?.[1];
-      const kw = raw ? cleanLine(raw, 60) : '';
-      if (kw && !seenBlocked.has(kw.toLowerCase())) { seenBlocked.add(kw.toLowerCase()); blocked.push(kw); }
+      const listRaw = cb?.[2] ?? /^[-*]\s+(.+)$/.exec(trimmed)?.[1];
+      if (!listRaw) continue;
+      const parts = listRaw.split(/\s*[|｜]\s*/);
+      const rawUrl = parts.length >= 2 ? parts.slice(1).join('|').trim() : parts[0]!.trim();
+      const url = toSafeHttpUrl(rawUrl);
+      if (!url) continue;
+      const key = canonicalizeUrl(url);
+      if (current.seen.has(key)) continue;
+      current.seen.add(key);
+      const name = cleanLine(parts.length >= 2 ? parts[0]! : new URL(url).hostname, 60) || new URL(url).hostname;
+      current.feeds.push({ name, url, enabled: cb ? cb[1]!.toLowerCase() === 'x' : true });
     }
   }
-  return { tags, blocked, notes: cleanNotes(noteLines.join('\n')), raw: markdown };
-}
-
-export function serializeInfoProfileMarkdown(p: { readonly tags: readonly InfoTagItem[]; readonly blocked: readonly string[]; readonly notes: string }): string {
-  const seenT = new Set<string>();
-  const seenB = new Set<string>();
-  const lines = ['# Info 偏好', '', '## 关注标签'];
-  for (const t of p.tags) {
-    const name = cleanLine(t.name, 40);
-    if (name && !seenT.has(name.toLowerCase())) { seenT.add(name.toLowerCase()); lines.push(`- [${t.enabled ? 'x' : ' '}] ${name}`); }
-  }
-  lines.push('', '## 屏蔽 / 不看');
-  for (const b of p.blocked) {
-    const kw = cleanLine(b, 60);
-    if (kw && !seenB.has(kw.toLowerCase())) { seenB.add(kw.toLowerCase()); lines.push(`- ${kw}`); }
-  }
-  const notes = cleanNotes(p.notes);
-  lines.push('', '## 补充说明', ...(notes ? [notes] : []));
-  return `${lines.join('\n')}\n`;
-}
-
-export const hasActiveProfileInterests = (p: InfoProfile | undefined): boolean =>
-  Boolean(p && (p.tags.some((t) => t.enabled) || p.notes.trim().length > 0));
-
-export function formatProfileContext(p: InfoProfile | undefined): string {
-  if (!p) return '';
-  const enabled = p.tags.filter((t) => t.enabled).map((t) => t.name);
-  const parts = [
-    enabled.length ? `关注标签：${enabled.join('、')}` : '',
-    p.blocked.length ? `屏蔽/不看：${p.blocked.join('、')}` : '',
-    p.notes ? `补充说明：${p.notes}` : '',
-  ].filter(Boolean);
-  return parts.join('\n').slice(0, 1200);
+  return {
+    topics: topics.map((t): InfoTopic => ({ name: t.name, feeds: t.feeds })),
+    maxAgeDays,
+    raw: markdown,
+  };
 }
 
 export async function loadInfoProfile(docs: DocStore, docName = INFO_PROFILE_DOC): Promise<InfoProfile> {
   const raw = await docs.read(docName);
   return parseInfoProfileMarkdown(raw || DEFAULT_INFO_PROFILE_MD);
-}
-
-export async function saveInfoProfile(docs: DocStore, content: string, docName = INFO_PROFILE_DOC): Promise<InfoProfile> {
-  await docs.write(docName, content, MAX_INFO_PROFILE_BYTES);
-  return parseInfoProfileMarkdown(content);
 }

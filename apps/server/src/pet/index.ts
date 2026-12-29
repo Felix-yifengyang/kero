@@ -1,5 +1,6 @@
 import { Pulse, type ContextManager, type EventBus, type MemorySystem } from '@kero/core';
 import type { Channel, ChatMessage, KeroEvent, ModelProvider } from '@kero/shared';
+import type { ServerModule } from '../module.ts';
 
 export interface ActivityNode {
   readonly app: string;
@@ -32,10 +33,16 @@ export interface PetPulseOptions {
   readonly systemPrompt?: string;
 }
 
+export interface PetControllerOptions extends PetPulseOptions {
+  readonly emitSse?: (event: string, data: unknown) => void;
+  readonly autoStart?: boolean;
+}
+
 const MAX_NODES = 6;
 const MAX_EDGES = 8;
 const IDLE_NODE = '离开';
 const PET_PULSE_SOURCE = 'kero-pulse';
+const PET_PATHS = new Set(['/pulse', '/pulse/trigger']);
 const DEFAULT_PET_EVENTS = ['window.focused', 'user.idle', 'user.active'] as const;
 const DEFAULT_PROMPT = [
   '你是陪在用户桌面的 Kero。',
@@ -205,4 +212,33 @@ export function createPetPulse(options: PetPulseOptions): Pulse {
       return { acted: true, reply };
     },
   });
+}
+
+/** 桌宠业务模块（与 info 平级，统一通过 ServerModule 接入服务端）。 */
+export function createPetController(options: PetControllerOptions): ServerModule {
+  const pulse = createPetPulse(options);
+  if (options.autoStart !== false) pulse.start();
+
+  return {
+    name: 'pet',
+    matches: (pathname) => PET_PATHS.has(pathname),
+    stop: () => pulse.stop(),
+    async handleRequest(req, res, url, method, { readObject, sendJson }) {
+      if (!PET_PATHS.has(url.pathname)) return false;
+      if (url.pathname === '/pulse') {
+        if (method === 'GET') return sendJson(res, 200, { enabled: pulse.isEnabled }), true;
+        if (method === 'POST') {
+          const enabled = (await readObject(req))['enabled'];
+          if (typeof enabled !== 'boolean') return sendJson(res, 400, { error: 'enabled 必须是布尔值' }), true;
+          if (enabled) pulse.start();
+          else pulse.stop();
+          options.emitSse?.('pulse', { enabled: pulse.isEnabled });
+          return sendJson(res, 200, { enabled: pulse.isEnabled }), true;
+        }
+        return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
+      }
+      if (method !== 'POST') return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
+      return sendJson(res, 200, { ok: true, acted: await pulse.runOnce() }), true;
+    },
+  };
 }

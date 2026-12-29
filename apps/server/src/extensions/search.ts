@@ -56,6 +56,7 @@ export interface SearchHit {
   readonly title: string;
   readonly url: string;
   readonly snippet: string;
+  readonly publishedAt?: string;
 }
 
 export interface SearchProvider {
@@ -78,7 +79,7 @@ function readLimit(args: Record<string, unknown>): number {
 function formatHits(hits: readonly SearchHit[]): string {
   if (hits.length === 0) return '（未找到相关搜索结果）';
   const text = hits
-    .map((hit, idx) => `${idx + 1}. ${hit.title}\n${hit.url}${hit.snippet ? `\n${hit.snippet}` : ''}`)
+    .map((hit, idx) => `${idx + 1}. ${hit.title}${hit.publishedAt ? ` (${hit.publishedAt})` : ''}\n${hit.url}${hit.snippet ? `\n${hit.snippet}` : ''}`)
     .join('\n\n');
   return text.length > MAX_TEXT_CHARS
     ? `${text.slice(0, MAX_TEXT_CHARS)}\n\n...（结果已截断，共 ${text.length} 字符）`

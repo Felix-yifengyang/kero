@@ -19,7 +19,7 @@ export interface StreamHandlers {
 
 export type EditableFileName = 'MEMORY.md' | 'SOUL.md' | 'RULES.md';
 export interface ProbeResult { readonly ok: boolean; readonly ms?: number; readonly name?: string; readonly enabled?: boolean; readonly error?: string }
-export interface HealthReport { readonly ok: boolean; readonly db: ProbeResult; readonly llm: ProbeResult; readonly judge: ProbeResult; readonly search: ProbeResult }
+export interface HealthReport { readonly ok: boolean; readonly db: ProbeResult; readonly llm: ProbeResult; readonly judge: ProbeResult }
 export interface TaskItem {
   readonly id: string; readonly title: string; readonly prompt: string; readonly runAt: number;
   readonly intervalMs?: number; readonly scope: 'main' | 'isolated'; readonly status: 'pending' | 'done' | 'failed' | 'cancelled'; readonly error?: string;
@@ -106,7 +106,7 @@ export class KeroApi {
   async fetchHealth(fresh = false): Promise<HealthReport> {
     const res = await fetch(`${this.baseUrl}/health${fresh ? '?fresh=1' : ''}`, { signal: AbortSignal.timeout(10_000) });
     const body = (await res.json().catch(() => null)) as (Partial<HealthReport> & { error?: unknown }) | null;
-    if ((res.ok || res.status === 503) && body?.db && body.llm && body.judge && body.search) return body as HealthReport;
+    if ((res.ok || res.status === 503) && body?.db && body.llm && body.judge) return body as HealthReport;
     throw new ApiError(res.status, typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`);
   }
 

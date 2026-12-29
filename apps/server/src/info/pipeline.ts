@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ChatMessage } from '@kero/shared';
 import type { MemoryEntry } from '@kero/core';
 import { canonicalizeUrl, runPool, toSafeHttpUrl } from './ingest.ts';
-import { formatProfileContext, hasActiveProfileInterests } from './profile.ts';
 import type {
   BriefingEntry, InfoBriefing, InfoBriefingKind, InfoBriefingTrack, InfoPipelineConfig,
   InfoPipelineDeps, RawInfoItem, RawStoryCluster, StoryEvaluation,
@@ -56,9 +55,9 @@ function similarTokens(a: Set<string>, b: Set<string>, threshold: number): boole
   return inter / (a.size + b.size - inter) >= threshold || (minSize >= 3 && inter / minSize >= 0.6);
 }
 
-export function computeRawStoryHeat(items: readonly RawInfoItem[], now: number, windowHours = 48, halfLifeHours = 24) {
-  const win = num(windowHours, 48, 1);
-  const half = num(halfLifeHours, 24, 0.1);
+export function computeRawStoryHeat(items: readonly RawInfoItem[], now: number, windowHours?: number, halfLifeHours = 72) {
+  const win = windowHours !== undefined ? num(windowHours, Infinity, 1) : Infinity;
+  const half = num(halfLifeHours, 72, 0.1);
   const bestBySrc = new Map<string, number>();
   let latestAt = 0;
   for (const item of items) {
@@ -75,11 +74,11 @@ export function computeRawStoryHeat(items: readonly RawInfoItem[], now: number, 
 
 export function clusterRawItems(items: readonly RawInfoItem[], cfg?: InfoPipelineConfig, seenUrls?: ReadonlySet<string>, seenStoryKeys?: ReadonlySet<string>): readonly RawStoryCluster[] {
   const now = num(cfg?.now, Date.now());
-  const winH = num(cfg?.windowHours, 48, 1);
-  const halfH = num(cfg?.halfLifeHours, 24, 0.1);
+  const winH = cfg?.windowHours !== undefined ? num(cfg.windowHours, Infinity, 1) : undefined;
+  const halfH = num(cfg?.halfLifeHours, 72, 0.1);
   const threshold = num(cfg?.clusterThreshold, 0.42, 0.05, 1);
   const eligible = items
-    .filter((i) => i.title.trim().length >= 4 && !seenUrls?.has(i.canonicalUrl) && i.publishedAt <= now + 2 * 3_600_000 && (now - i.publishedAt) <= winH * 3_600_000)
+    .filter((i) => i.title.trim().length >= 4 && !seenUrls?.has(i.canonicalUrl) && i.publishedAt <= now + 2 * 3_600_000 && (winH === undefined || now - i.publishedAt <= winH * 3_600_000))
     .sort((a, b) => b.publishedAt - a.publishedAt || (b.summary?.length ?? 0) - (a.summary?.length ?? 0) || a.canonicalUrl.localeCompare(b.canonicalUrl) || a.id.localeCompare(b.id));
 
   const groups: { lead: RawInfoItem; leadTokens: Set<string>; urls: Set<string>; items: RawInfoItem[] }[] = [];
@@ -125,43 +124,27 @@ const toScore = (v: unknown) => {
   return Number.isFinite(n) ? Math.min(10, Math.max(0, n)) : 0;
 };
 
-function buildEval(cluster: RawStoryCluster, hasSignal: boolean, raw: { isSpam: boolean; blocked: boolean; fitScore: number; objectiveScore: number; fitReason: string; objectiveReason: string }): StoryEvaluation {
-  const fitScore = hasSignal && !raw.blocked && !raw.isSpam ? round(toScore(raw.fitScore)) : 0;
+function buildEval(cluster: RawStoryCluster, raw: { isSpam: boolean; objectiveScore: number; objectiveReason: string }): StoryEvaluation {
   const objectiveScore = !raw.isSpam ? round(toScore(raw.objectiveScore)) : 0;
   return {
-    cluster, isSpam: raw.isSpam, blocked: raw.blocked, fitScore, objectiveScore,
-    fitReason: raw.fitReason, objectiveReason: raw.objectiveReason,
+    cluster, isSpam: raw.isSpam, objectiveScore,
+    objectiveReason: raw.objectiveReason,
     heat: round(cluster.sourceHeat * objectiveScore, 3),
-    interestScore: hasSignal && !raw.blocked && !raw.isSpam ? round(fitScore * 0.65 + objectiveScore * 0.35) : 0,
   };
 }
 
 export async function evaluateStories(clusters: readonly RawStoryCluster[], deps: InfoPipelineDeps, cfg?: InfoPipelineConfig): Promise<readonly StoryEvaluation[]> {
   if (clusters.length === 0) return [];
-  const profileText = formatProfileContext(deps.profile);
   const memoryText = formatMemoryContext(deps.memories);
-  const hasSignal = hasActiveProfileInterests(deps.profile) || memoryText.length > 0;
-  const blockList = (deps.profile?.blocked ?? []).map((b) => b.trim().toLowerCase()).filter((b) => b.length >= 2);
-  const isHardBlocked = (c: RawStoryCluster) => {
-    if (!blockList.length) return false;
-    const hay = [c.headline, ...c.items.flatMap((i) => [i.title, ...(i.tags ?? [])])].join(' ').toLowerCase();
-    return blockList.some((kw) => hay.includes(kw));
-  };
-
   const results = new Map<string, StoryEvaluation>();
-  const pending: RawStoryCluster[] = [];
-  for (const c of clusters) {
-    if (isHardBlocked(c)) results.set(c.storyId, buildEval(c, hasSignal, { isSpam: false, blocked: true, fitScore: 0, objectiveScore: 0, fitReason: '命中屏蔽词', objectiveReason: '命中屏蔽词' }));
-    else pending.push(c);
-  }
-
   const chunks: RawStoryCluster[][] = [];
-  for (let i = 0; i < pending.length; i += 15) chunks.push(pending.slice(i, i + 15));
+  for (let i = 0; i < clusters.length; i += 15) chunks.push(clusters.slice(i, i + 15));
   const sys = [
-    '你是严格的情报评估器，按 JSON 返回 {"evaluations":[{"storyId","isSpam","blocked","fitScore","objectiveScore","fitReason","objectiveReason"}]}。',
-    'objectiveScore(0-10)只看实质份量/信息增量/证据强度，禁止因大厂/名校/融资/术语加分；fitScore(0-10)对照用户偏好与记忆打分（无偏好时填0）。理由各不超过25字。',
+    '你是严格的情报评估器，按 JSON 返回 {"evaluations":[{"storyId","isSpam","objectiveScore","objectiveReason"}]}。',
+    'objectiveScore(0-10)只看实质份量/信息增量/证据强度，禁止因大厂/名校/融资/术语加分。理由不超过25字。',
     cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '',
-    profileText ? `用户偏好：\n${profileText}` : '', memoryText ? `长期记忆：\n${memoryText}` : '',
+    deps.topic ? `当前分类：${deps.topic.name}` : '',
+    memoryText ? `长期记忆：\n${memoryText}` : '',
   ].filter(Boolean).join('\n');
 
   await runPool(chunks, cfg?.scoreConcurrency ?? 4, async (chunk) => {
@@ -173,45 +156,37 @@ export async function evaluateStories(clusters: readonly RawStoryCluster[], deps
       if (Array.isArray(list)) for (const x of list) if (typeof x === 'object' && x !== null && typeof (x as Record<string, unknown>)['storyId'] === 'string') byId.set(String((x as Record<string, unknown>)['storyId']), x as Record<string, unknown>);
       for (const c of chunk) {
         const rec = byId.get(c.storyId);
-        results.set(c.storyId, buildEval(c, hasSignal, {
-          isSpam: rec?.['isSpam'] === true, blocked: rec?.['blocked'] === true,
-          fitScore: toScore(rec?.['fitScore']), objectiveScore: toScore(rec?.['objectiveScore']),
-          fitReason: typeof rec?.['fitReason'] === 'string' ? rec['fitReason'].trim() : '',
+        results.set(c.storyId, buildEval(c, {
+          isSpam: rec?.['isSpam'] === true,
+          objectiveScore: toScore(rec?.['objectiveScore']),
           objectiveReason: typeof rec?.['objectiveReason'] === 'string' ? rec['objectiveReason'].trim() : '',
         }));
       }
     } catch (err: unknown) {
       console.error('[kero-info] evaluate error:', err instanceof Error ? err.message : String(err));
-      for (const c of chunk) results.set(c.storyId, buildEval(c, hasSignal, { isSpam: false, blocked: false, fitScore: 0, objectiveScore: 0, fitReason: '', objectiveReason: '评估失败' }));
+      for (const c of chunk) results.set(c.storyId, buildEval(c, { isSpam: false, objectiveScore: 0, objectiveReason: '评估失败' }));
     }
   });
   return clusters.map((c) => results.get(c.storyId)!);
 }
 
-export function selectDualTrackStories(evals: readonly StoryEvaluation[], hasSignal: boolean, cfg?: InfoPipelineConfig) {
-  const iMax = Math.floor(num(cfg?.interestMaxEntries, 5, 0, 50));
-  const gMax = Math.floor(num(cfg?.globalMaxEntries, 3, 0, 50));
-  const iFit = num(cfg?.interestMinFit, 6.0, 0, 10);
-  const iQual = num(cfg?.interestMinQuality, 5.0, 0, 10);
-  const gQual = num(cfg?.globalMinQuality, 6.8, 0, 10);
-  const interest = hasSignal
-    ? evals.filter((e) => !e.isSpam && !e.blocked && e.fitScore >= iFit && e.objectiveScore >= iQual)
-      .sort((a, b) => b.interestScore - a.interestScore || b.fitScore - a.fitScore || b.cluster.latestAt - a.cluster.latestAt).slice(0, iMax)
-    : [];
-  const picked = new Set(interest.map((e) => e.cluster.storyId));
-  const global = evals.filter((e) => !picked.has(e.cluster.storyId) && !e.isSpam && !e.blocked && e.objectiveScore >= gQual)
-    .sort((a, b) => b.heat - a.heat || b.objectiveScore - a.objectiveScore || b.cluster.latestAt - a.cluster.latestAt).slice(0, gMax);
-  return { interest, global };
+export function selectSubscribedStories(evals: readonly StoryEvaluation[], cfg?: InfoPipelineConfig) {
+  const maxEntries = Math.floor(num(cfg?.interestMaxEntries, 8, 0, 50));
+  return evals
+    .filter((e) => !e.isSpam)
+    .sort((a, b) => b.objectiveScore - a.objectiveScore || b.cluster.latestAt - a.cluster.latestAt)
+    .slice(0, maxEntries);
 }
 
 export interface SelectedStoryForWriting { readonly evaluation: StoryEvaluation; readonly track: InfoBriefingTrack }
 
 export async function writeBriefingEntries(selected: readonly SelectedStoryForWriting[], deps: InfoPipelineDeps, cfg?: InfoPipelineConfig): Promise<readonly BriefingEntry[]> {
-  const profileCtx = formatProfileContext(deps.profile);
   const memCtx = formatMemoryContext(deps.memories);
   const sys = [
-    '你是极简中文情报编辑，输出 JSON {"title","summary","reason","tags"}：title≤28字无标题党，summary 1-2句事实，reason 1句（interest写命中哪条偏好/记忆，global写行业影响，breaking写紧迫影响），tags 1-3个短词。',
-    cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '', profileCtx ? `偏好：\n${profileCtx}` : '', memCtx ? `记忆：\n${memCtx}` : '',
+    '你是极简中文情报编辑，输出 JSON {"title","summary","reason","tags"}：title≤28字无标题党（非中文标题译为中文），summary 1-2句事实，reason 1句说明核心看点，tags 1-3个短词。',
+    cfg?.domainRules ? `领域规则：${cfg.domainRules}` : '',
+    deps.topic ? `当前分类：${deps.topic.name}` : '',
+    memCtx ? `记忆：\n${memCtx}` : '',
   ].filter(Boolean).join('\n');
 
   return runPool(selected, cfg?.scoreConcurrency ?? 4, async ({ evaluation: ev, track }) => {
@@ -221,10 +196,10 @@ export async function writeBriefingEntries(selected: readonly SelectedStoryForWr
     const sources = [...new Set(ev.cluster.independentSources.map((id) => nameById.get(id) ?? id))];
     const rawTags = [...new Map(items.flatMap((i) => i.tags ?? []).map((t) => [t.toLowerCase(), t])).values()].slice(0, 3);
     const fallback: BriefingEntry = {
-      storyId: ev.cluster.storyId, storyKey: ev.cluster.storyKey, track, title: ev.cluster.headline,
+      storyId: ev.cluster.storyId, storyKey: ev.cluster.storyKey, ...(deps.topic ? { topic: deps.topic.name } : {}), track, title: ev.cluster.headline,
       summary: items[0]?.summary?.slice(0, 180) || ev.cluster.headline,
-      reason: (track === 'interest' ? ev.fitReason : ev.objectiveReason) || '高价值更新',
-      tags: rawTags, urls, sources, avgScore: track === 'interest' ? ev.interestScore : ev.objectiveScore,
+      reason: ev.objectiveReason || '高价值更新',
+      tags: rawTags, urls, sources, avgScore: ev.objectiveScore,
       heat: ev.heat, publishedAt: ev.cluster.latestAt,
     };
     try {
@@ -260,13 +235,12 @@ export function formatBriefingMarkdown(entries: readonly BriefingEntry[], genera
   }).join('\n');
 
   if (kind === 'breaking') return `### 【突发】${dateStr} ${pad(d.getHours())}:${pad(d.getMinutes())} 情报快讯\n\n${fmt(entries)}`;
-  const interest = entries.filter((e) => e.track === 'interest');
-  const global = entries.filter((e) => e.track !== 'interest');
-  return [
-    `### ${dateStr} 情报速报`,
-    ...(interest.length ? ['', '#### 我关心的', fmt(interest)] : []),
-    ...(global.length ? ['', '#### 破茧热点', fmt(global)] : []),
-  ].join('\n');
+  if (entries.some((e) => e.topic)) {
+    const groups = new Map<string, BriefingEntry[]>();
+    for (const e of entries) { const k = e.topic ?? '其他'; const arr = groups.get(k) ?? []; arr.push(e); groups.set(k, arr); }
+    return [`### ${dateStr} 订阅速报`, ...[...groups.entries()].map(([name, list]) => `\n#### ${name}\n\n${fmt(list)}`)].join('\n');
+  }
+  return [`### ${dateStr} 订阅速报`, '', fmt(entries)].join('\n');
 }
 
 export async function runInfoPipeline(items: readonly RawInfoItem[], deps: InfoPipelineDeps, cfg?: InfoPipelineConfig): Promise<InfoBriefing> {
@@ -276,18 +250,14 @@ export async function runInfoPipeline(items: readonly RawInfoItem[], deps: InfoP
   const prefilteredCount = clusters.reduce((s, c) => s + c.items.length, 0);
   const empty = (scored = 0, passed = 0): InfoBriefing => ({
     id: randomUUID(), kind: 'scheduled', generatedAt, entries: [], markdown: '',
-    stats: { inputCount: items.length, prefilteredCount, scoredCount: scored, passedCount: passed, clusterCount: clusters.length, publishedCount: 0, interestCount: 0, globalCount: 0 },
+    stats: { inputCount: items.length, prefilteredCount, scoredCount: scored, passedCount: passed, clusterCount: clusters.length, publishedCount: 0 },
   });
   if (!clusters.length) return empty();
 
   const evals = await evaluateStories(clusters, deps, eff);
-  const passedCount = evals.filter((e) => !e.isSpam && !e.blocked).length;
-  const hasSignal = hasActiveProfileInterests(deps.profile) || formatMemoryContext(deps.memories).length > 0;
-  const { interest, global } = selectDualTrackStories(evals, hasSignal, eff);
-  const selected: SelectedStoryForWriting[] = [
-    ...interest.map((evaluation) => ({ evaluation, track: 'interest' as const })),
-    ...global.map((evaluation) => ({ evaluation, track: 'global' as const })),
-  ];
+  const passedCount = evals.filter((e) => !e.isSpam).length;
+  const picked = selectSubscribedStories(evals, eff);
+  const selected: SelectedStoryForWriting[] = picked.map((evaluation) => ({ evaluation, track: 'interest' as const }));
   if (!selected.length) return empty(evals.length, passedCount);
 
   const entries = await writeBriefingEntries(selected, deps, eff);
@@ -296,7 +266,7 @@ export async function runInfoPipeline(items: readonly RawInfoItem[], deps: InfoP
     markdown: formatBriefingMarkdown(entries, generatedAt, 'scheduled'),
     stats: {
       inputCount: items.length, prefilteredCount, scoredCount: evals.length, passedCount,
-      clusterCount: clusters.length, publishedCount: entries.length, interestCount: interest.length, globalCount: global.length,
+      clusterCount: clusters.length, publishedCount: entries.length,
     },
   };
 }
