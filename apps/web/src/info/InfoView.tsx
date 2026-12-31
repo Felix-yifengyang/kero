@@ -15,6 +15,7 @@ const safeUrl = (raw?: string) => {
   try { const u = new URL(raw); return u.protocol === 'http:' || u.protocol === 'https:' ? u.toString() : undefined; } catch { return undefined; }
 };
 const fmtDate = (ts: number) => { const d = new Date(ts); return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`; };
+const fmtDateTime = (ts: number) => { const d = new Date(ts); return `${fmtDate(ts)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 
 /** 情报速报视图：复用外层 KeroApi/SSE，追问可直接切回对话流。 */
 export function InfoView({ infoApi, briefings, onBriefingAdded, onAsk, onError }: Props) {
@@ -71,10 +72,12 @@ export function InfoView({ infoApi, briefings, onBriefingAdded, onAsk, onError }
               <a href={link} target="_blank" rel="noopener noreferrer" onClick={() => interact(entry, 'opened')} className="text-sm font-medium hover:underline">{entry.title}</a>
             ) : <h3 className="text-sm font-medium">{entry.title}</h3>}
           </div>
-          <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{entry.avgScore.toFixed(1)} 分</span>
+          {entry.avgScore > 0 && (
+            <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{entry.avgScore.toFixed(1)} 分</span>
+          )}
         </div>
-        <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">{entry.summary}</p>
-        <div className="border-l-2 border-zinc-300 pl-2.5 text-xs text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">关注点：{entry.reason}</div>
+        {entry.summary && <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">{entry.summary}</p>}
+        {entry.reason && <div className="border-l-2 border-zinc-300 pl-2.5 text-xs text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">关注点：{entry.reason}</div>}
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
           <span>{fmtDate(entry.publishedAt)}</span>
           <span>·</span>
@@ -113,7 +116,7 @@ export function InfoView({ infoApi, briefings, onBriefingAdded, onAsk, onError }
           <div className="flex flex-wrap gap-1.5">
             {briefings.map((b) => (
               <button key={b.id} type="button" onClick={() => setSelectedId(b.id)} className={`rounded-full px-3 py-1 text-xs ${b.id === selected?.id ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900' : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'}`}>
-                {b.kind === 'breaking' ? '突发 · ' : ''}{fmtDate(b.generatedAt)} · {b.entries.length} 条
+                {b.kind === 'breaking' ? '突发 · ' : ''}{fmtDateTime(b.generatedAt)} · {b.entries.length} 条
               </button>
             ))}
           </div>

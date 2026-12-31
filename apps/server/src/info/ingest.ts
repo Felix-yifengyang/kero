@@ -60,10 +60,11 @@ const decodeEntities = (s: string) =>
 
 const unwrapText = (raw: string, isHtml: boolean) => {
   const cdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<!--[\s\S]*?-->/g, ' ');
+  const decoded = isHtml ? decodeEntities(cdata) : cdata;
   const text = isHtml
-    ? cdata.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
-    : cdata;
-  return decodeEntities(text).replace(/\s+/g, ' ').trim();
+    ? decoded.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    : decoded;
+  return (isHtml ? decodeEntities(text) : text).replace(/\s+/g, ' ').trim();
 };
 
 const parseTs = (raw: string | undefined, fallback: number): number => {
@@ -93,6 +94,10 @@ async function fetchText(url: string, opt: FeedIngestOptions): Promise<string> {
   const timeoutMs = opt.timeoutMs && opt.timeoutMs > 0 ? opt.timeoutMs : 15_000;
   const maxBytes = opt.maxResponseBytes && opt.maxResponseBytes > 0 ? opt.maxResponseBytes : 2 * 1024 * 1024;
   const res = await (opt.fetchImpl ?? fetch)(url, {
+    headers: {
+      'User-Agent': 'KeroInfoBot/1.0',
+      Accept: '*/*',
+    },
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -112,16 +117,16 @@ async function fetchText(url: string, opt: FeedIngestOptions): Promise<string> {
 }
 
 export function parseFeedXml(xml: string, source: { readonly id: string; readonly name: string; readonly baseUrl?: string; readonly limit?: number }, now: number): RawInfoItem[] {
-  const limit = Math.max(0, Math.min(100, Math.floor(source.limit ?? 20)));
+  const hasLimit = source.limit !== undefined && Number.isFinite(source.limit);
+  const limit = hasLimit ? Math.max(0, Math.floor(source.limit!)) : Infinity;
   if (limit === 0) return [];
   const feedBase = /xml:base\s*=\s*["']([^"']+)["']/i.exec(xml.slice(0, 2048))?.[1] ?? source.baseUrl;
   const blocks = xml.matchAll(/<(?:[a-zA-Z0-9_-]+:)?(item|entry)(?:\s[^>]*)?>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?\1>/gi);
   const out: RawInfoItem[] = [];
   for (const match of blocks) {
-    if (out.length >= limit) break;
     const block = match[2] ?? '';
     const rawTitle = readTag(block, ['title']);
-    const title = rawTitle ? unwrapText(rawTitle, rawTitle.includes('<![CDATA[')) : '';
+    const title = rawTitle ? unwrapText(rawTitle, true) : '';
     if (!title) continue;
     let rawLink = readTag(block, ['link'])?.trim();
     if (!rawLink) {
@@ -146,7 +151,8 @@ export function parseFeedXml(xml: string, source: { readonly id: string; readonl
       ...(summary ? { summary } : {}), ...(author ? { author } : {}), ...(tags.length ? { tags } : {}),
     });
   }
-  return out;
+  out.sort((a, b) => b.publishedAt - a.publishedAt);
+  return hasLimit ? out.slice(0, limit) : out;
 }
 
 export async function ingestFeeds(feeds: readonly InfoFeedItem[], opt: FeedIngestOptions = {}) {
@@ -157,7 +163,7 @@ export async function ingestFeeds(feeds: readonly InfoFeedItem[], opt: FeedInges
     const sourceId = feedSourceId(feed.url);
     try {
       const xml = await fetchText(feed.url, opt);
-      return parseFeedXml(xml, { id: sourceId, name: feed.name, baseUrl: feed.url, limit: opt.perFeedLimit ?? 20 }, now);
+      return parseFeedXml(xml, { id: sourceId, name: feed.name, baseUrl: feed.url, ...(opt.perFeedLimit !== undefined ? { limit: opt.perFeedLimit } : {}) }, now);
     } catch (err: unknown) {
       errors.push({ sourceId, sourceName: feed.name, error: err instanceof Error ? err.message : String(err) });
       return [] as RawInfoItem[];

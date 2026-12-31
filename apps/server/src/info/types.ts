@@ -5,11 +5,13 @@ import type { ServerModule, ServerRouteHelpers } from '../module.ts';
 export const INFO_EVENTS = {
   fetched: 'info.fetched',
   briefing: 'info.briefing',
+  pulled: 'info.pulled',
   interacted: 'info.interacted',
 } as const;
 export const INFO_BRIEFING_SOURCE = 'kero-info';
 
 export type InfoBriefingKind = 'scheduled' | 'breaking';
+export type InfoBriefingTrigger = 'daily' | 'manual';
 export type InfoBriefingTrack = 'interest' | 'breaking';
 export type InfoInteractionAction = 'opened' | 'saved' | 'dismissed' | 'asked';
 
@@ -20,7 +22,6 @@ export interface InfoTopic {
 }
 export interface InfoProfile {
   readonly topics: readonly InfoTopic[];
-  readonly maxAgeDays: number;
   readonly raw: string;
 }
 
@@ -86,6 +87,8 @@ export interface BriefingStats {
 export interface InfoBriefing {
   readonly id: string;
   readonly kind?: InfoBriefingKind;
+  readonly trigger?: InfoBriefingTrigger;
+  readonly since?: number;
   readonly generatedAt: number;
   readonly entries: readonly BriefingEntry[];
   readonly markdown: string;
@@ -95,6 +98,7 @@ export interface InfoBriefing {
 export interface InfoPipelineConfig {
   readonly domainRules?: string;
   readonly interestMaxEntries?: number;
+  readonly since?: number;
   readonly windowHours?: number;
   readonly halfLifeHours?: number;
   readonly clusterThreshold?: number;
@@ -139,6 +143,9 @@ export interface InfoControllerOptions {
   readonly memoryFilePath?: string;
   readonly config?: InfoPipelineConfig;
   readonly dedupLookbackDays?: number;
+  readonly autoSchedule?: boolean;
+  readonly ingestIntervalMs?: number;
+  readonly dailyHour?: number;
 }
 
 export type InfoController = ServerModule;
