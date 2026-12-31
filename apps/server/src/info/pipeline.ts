@@ -97,6 +97,7 @@ function toBriefingEntry(item: RawInfoItem, topicName?: string): BriefingEntry {
     tags: item.tags ? [...item.tags] : [],
     urls: safe ? [safe] : [],
     sources: [item.sourceName],
+    ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
     avgScore: 0,
     heat: 0,
     publishedAt: item.publishedAt,

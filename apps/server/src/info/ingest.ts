@@ -72,6 +72,37 @@ const parseTs = (raw: string | undefined, fallback: number): number => {
   return fallback;
 };
 
+const extractImageUrl = (block: string, rawDesc: string | undefined, baseUrl: string | undefined): string | undefined => {
+  const enc = /<(?:[a-zA-Z0-9_-]+:)?enclosure\b([^>]*)\/?>/gi;
+  for (const m of block.matchAll(enc)) {
+    const attrs = m[1] ?? '';
+    if (!/type\s*=\s*["']image\//i.test(attrs)) continue;
+    const raw = /url\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
+    const safe = toSafeHttpUrl(raw ? decodeEntities(raw) : undefined, baseUrl);
+    if (safe) return safe;
+  }
+  const media = /<(?:media:content|media:thumbnail)\b([^>]*)\/?>/gi;
+  for (const m of block.matchAll(media)) {
+    const attrs = m[1] ?? '';
+    const raw = /url\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1];
+    const safe = toSafeHttpUrl(raw ? decodeEntities(raw) : undefined, baseUrl);
+    if (safe) return safe;
+  }
+  const htmlCandidates = [
+    readTag(block, ['encoded', 'content']),
+    rawDesc,
+    readTag(block, ['summary']),
+  ];
+  for (const cand of htmlCandidates) {
+    if (!cand) continue;
+    const html = decodeEntities(cand.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'));
+    const img = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i.exec(html)?.[1];
+    const safe = toSafeHttpUrl(img ? decodeEntities(img) : undefined, baseUrl);
+    if (safe) return safe;
+  }
+  return undefined;
+};
+
 const readTag = (block: string, names: readonly string[]): string | undefined => {
   for (const name of names) {
     const m = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[a-zA-Z0-9_-]+:)?${name}>`, 'i').exec(block);
@@ -139,6 +170,7 @@ export function parseFeedXml(xml: string, source: { readonly id: string; readonl
     const canonicalUrl = canonicalizeUrl(url);
     const rawDesc = readTag(block, ['description', 'summary', 'content', 'encoded']);
     const summary = rawDesc ? unwrapText(rawDesc, true).slice(0, 600) : undefined;
+    const imageUrl = extractImageUrl(block, rawDesc, feedBase);
     const rawAuthor = readTag(block, ['creator', 'author']);
     const author = rawAuthor ? unwrapText(readTag(rawAuthor, ['name']) ?? rawAuthor, false).slice(0, 80) : undefined;
     const tags = [...new Set([
@@ -148,7 +180,7 @@ export function parseFeedXml(xml: string, source: { readonly id: string; readonl
     out.push({
       id: makeItemId(source.id, canonicalUrl), sourceId: source.id, sourceName: source.name,
       title, url, canonicalUrl, publishedAt: parseTs(readTag(block, ['pubDate', 'published', 'updated', 'date']), now), fetchedAt: now,
-      ...(summary ? { summary } : {}), ...(author ? { author } : {}), ...(tags.length ? { tags } : {}),
+      ...(summary ? { summary } : {}), ...(author ? { author } : {}), ...(imageUrl ? { imageUrl } : {}), ...(tags.length ? { tags } : {}),
     });
   }
   out.sort((a, b) => b.publishedAt - a.publishedAt);

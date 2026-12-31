@@ -1,14 +1,13 @@
 @import "tailwindcss";
+@import "./theme.css";
 
 @layer base {
-  :root {
-    color-scheme: light dark;
-  }
-
   html,
   body,
   #root {
     height: 100%;
+    background: var(--k-bg);
+    color: var(--k-ink);
   }
 
   body {

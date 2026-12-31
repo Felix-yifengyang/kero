@@ -36,6 +36,7 @@ export interface RawInfoItem {
   readonly author?: string;
   readonly publishedAt: number;
   readonly fetchedAt: number;
+  readonly imageUrl?: string;
   readonly tags?: readonly string[];
 }
 
@@ -70,6 +71,7 @@ export interface BriefingEntry {
   readonly tags: readonly string[];
   readonly urls: readonly string[];
   readonly sources: readonly string[];
+  readonly imageUrl?: string;
   readonly avgScore: number;
   readonly heat: number;
   readonly publishedAt: number;

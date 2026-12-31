@@ -14,7 +14,7 @@ import {
 export const INFO_MEMORY_INSTRUCTIONS =
   '这条情报交互反馈是否反映用户对特定主题、方向或信息源的稳定兴趣或排斥？偶发点开算否，明确收藏/追问/不感兴趣记为 preference 或 tentative。';
 
-const INFO_PATHS = new Set(['/info/briefings', '/info/run', '/info/interact']);
+const INFO_PATHS = new Set(['/info/briefings', '/info/items', '/info/run', '/info/interact']);
 const INFO_INGEST_SOURCE = 'kero-info-ingest';
 const DEFAULT_WINDOW_HOURS = 24;
 const DEFAULT_INGEST_INTERVAL_MS = 2 * 3_600_000;
@@ -46,10 +46,11 @@ function parseRawInfoItem(v: unknown): RawInfoItem | undefined {
   const fetchedAt = typeof v['fetchedAt'] === 'number' && Number.isFinite(v['fetchedAt']) ? v['fetchedAt'] : publishedAt;
   const summary = typeof v['summary'] === 'string' && v['summary'].trim() ? v['summary'] : undefined;
   const author = typeof v['author'] === 'string' && v['author'].trim() ? v['author'] : undefined;
+  const imageUrl = typeof v['imageUrl'] === 'string' ? toSafeHttpUrl(v['imageUrl']) : undefined;
   const tags = Array.isArray(v['tags']) ? v['tags'].filter((t): t is string => typeof t === 'string' && Boolean(t.trim())) : [];
   return {
     id, sourceId, sourceName, title, url, canonicalUrl, publishedAt, fetchedAt,
-    ...(summary ? { summary } : {}), ...(author ? { author } : {}), ...(tags.length ? { tags } : {}),
+    ...(summary ? { summary } : {}), ...(author ? { author } : {}), ...(imageUrl ? { imageUrl } : {}), ...(tags.length ? { tags } : {}),
   };
 }
 
@@ -300,6 +301,85 @@ export function createInfoController(opt: InfoControllerOptions): InfoController
     },
     async handleRequest(req, res, url, method, { readObject, sendJson }) {
       if (!INFO_PATHS.has(url.pathname)) return false;
+      if (url.pathname === '/info/items') {
+        if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
+        const limitRaw = Number(url.searchParams.get('limit') || 30);
+        const lim = Math.floor(num(limitRaw, -1, 1, 100));
+        if (lim < 1) return sendJson(res, 400, { error: 'limit 无效' }), true;
+        const reqTopic = url.searchParams.get('topic')?.trim() || '';
+        const reqSource = url.searchParams.get('source')?.trim() || '';
+        const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+        const cursorRaw = url.searchParams.get('cursor')?.trim() || '';
+        let curTs: number | undefined;
+        let curId = '';
+        if (cursorRaw) {
+          const idx = cursorRaw.indexOf(':');
+          const tsPart = idx > 0 ? Number(cursorRaw.slice(0, idx)) : Number.NaN;
+          if (!Number.isFinite(tsPart) || idx <= 0) return sendJson(res, 400, { error: 'cursor 无效' }), true;
+          curTs = tsPart;
+          curId = cursorRaw.slice(idx + 1);
+        }
+
+        const events = await opt.bus.query({ type: INFO_EVENTS.briefing, source: INFO_BRIEFING_SOURCE, order: 'desc', limit: 500 });
+        const seen = new Set<string>();
+        const allEntries: BriefingEntry[] = [];
+        for (const ev of events) {
+          const list = isRec(ev.data) && Array.isArray(ev.data['entries']) ? ev.data['entries'] : [];
+          for (const raw of list) {
+            if (!isRec(raw) || typeof raw['storyId'] !== 'string' || typeof raw['title'] !== 'string') continue;
+            const entry = raw as unknown as BriefingEntry;
+            const key = entry.storyKey || entry.storyId;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            allEntries.push(entry);
+          }
+        }
+        allEntries.sort((a, b) => b.publishedAt - a.publishedAt || b.storyId.localeCompare(a.storyId));
+
+        const topicCounts = new Map<string, number>();
+        for (const e of allEntries) {
+          const t = e.topic?.trim() || '未分类';
+          topicCounts.set(t, (topicCounts.get(t) ?? 0) + 1);
+        }
+        const topics = [...topicCounts.entries()].map(([name, count]) => ({ name, count }));
+        const activeTopic = reqTopic && topicCounts.has(reqTopic) ? reqTopic : (topics[0]?.name ?? '');
+
+        const topicPool = activeTopic
+          ? allEntries.filter((e) => (e.topic?.trim() || '未分类') === activeTopic)
+          : [];
+        const sourceCounts = new Map<string, number>();
+        for (const e of topicPool) {
+          for (const s of e.sources) sourceCounts.set(s, (sourceCounts.get(s) ?? 0) + 1);
+        }
+        const sources = [...sourceCounts.entries()].map(([name, count]) => ({ name, count }));
+        const activeSource = reqSource && sourceCounts.has(reqSource) ? reqSource : '';
+
+        const filtered = topicPool.filter((e) => {
+          if (activeSource && !e.sources.includes(activeSource)) return false;
+          if (!q) return true;
+          return e.title.toLowerCase().includes(q)
+            || e.summary.toLowerCase().includes(q)
+            || e.sources.some((s) => s.toLowerCase().includes(q))
+            || e.tags.some((t) => t.toLowerCase().includes(q));
+        });
+
+        const afterCursor = curTs === undefined
+          ? filtered
+          : filtered.filter((e) => e.publishedAt < curTs || (e.publishedAt === curTs && e.storyId.localeCompare(curId) < 0));
+        const page = afterCursor.slice(0, lim);
+        const hasMore = afterCursor.length > lim;
+        const last = page[page.length - 1];
+        const nextCursor = hasMore && last ? `${last.publishedAt}:${last.storyId}` : undefined;
+
+        return sendJson(res, 200, {
+          items: page,
+          hasMore,
+          ...(nextCursor ? { nextCursor } : {}),
+          activeTopic,
+          topics,
+          sources,
+        }), true;
+      }
       if (url.pathname === '/info/briefings') {
         if (method !== 'GET') return sendJson(res, 405, { error: 'Method Not Allowed' }), true;
         const lim = Math.floor(num(Number(url.searchParams.get('limit') || 20), -1, 1, 100));

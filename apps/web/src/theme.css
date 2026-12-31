@@ -1,0 +1,235 @@
+/* Kero 全站统一设计规范（唯一来源）
+ * 新增页面或组件时优先使用本文件的语义变量与 .k-* 基础类。
+ */
+
+:root {
+  color-scheme: light dark;
+
+  --k-bg: #f5f5f7;
+  --k-bg-elevated: #ffffff;
+  --k-bg-muted: #ececef;
+  --k-bg-glass: rgba(255, 255, 255, 0.86);
+  --k-backdrop: rgba(15, 15, 20, 0.36);
+
+  --k-ink: #18181b;
+  --k-ink-secondary: #52525b;
+  --k-ink-muted: #8a8a93;
+
+  --k-line: rgba(24, 24, 27, 0.08);
+  --k-line-strong: rgba(24, 24, 27, 0.16);
+
+  --k-accent: #ff2e4d;
+  --k-accent-hover: #e52340;
+  --k-accent-soft: rgba(255, 46, 77, 0.1);
+
+  --k-ok: #10b981;
+  --k-warn: #f59e0b;
+  --k-err: #e11d48;
+  --k-err-soft: rgba(225, 29, 72, 0.09);
+
+  --k-radius-card: 16px;
+  --k-radius-modal: 20px;
+  --k-radius-control: 10px;
+  --k-radius-pill: 9999px;
+
+  --k-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 1px var(--k-line);
+  --k-shadow-card-hover: 0 10px 26px rgba(0, 0, 0, 0.09), 0 0 0 1px var(--k-line-strong);
+  --k-shadow-overlay: 0 20px 48px rgba(0, 0, 0, 0.18), 0 0 0 1px var(--k-line);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --k-bg: #0e0e11;
+    --k-bg-elevated: #18181d;
+    --k-bg-muted: #232329;
+    --k-bg-glass: rgba(18, 18, 22, 0.86);
+    --k-backdrop: rgba(0, 0, 0, 0.58);
+
+    --k-ink: #f4f4f6;
+    --k-ink-secondary: #c4c4cc;
+    --k-ink-muted: #8a8a96;
+
+    --k-line: rgba(255, 255, 255, 0.08);
+    --k-line-strong: rgba(255, 255, 255, 0.16);
+
+    --k-accent: #ff4d67;
+    --k-accent-hover: #ff647b;
+    --k-accent-soft: rgba(255, 77, 103, 0.16);
+
+    --k-err-soft: rgba(244, 63, 94, 0.14);
+
+    --k-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25), 0 0 0 1px var(--k-line);
+    --k-shadow-card-hover: 0 12px 28px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--k-line-strong);
+    --k-shadow-overlay: 0 24px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--k-line);
+  }
+}
+
+@theme inline {
+  --color-canvas: var(--k-bg);
+  --color-surface: var(--k-bg-elevated);
+  --color-muted-bg: var(--k-bg-muted);
+  --color-ink: var(--k-ink);
+  --color-ink-secondary: var(--k-ink-secondary);
+  --color-ink-muted: var(--k-ink-muted);
+  --color-line: var(--k-line);
+  --color-line-strong: var(--k-line-strong);
+  --color-accent: var(--k-accent);
+  --color-accent-hover: var(--k-accent-hover);
+  --color-accent-soft: var(--k-accent-soft);
+  --radius-card: var(--k-radius-card);
+  --radius-modal: var(--k-radius-modal);
+  --radius-control: var(--k-radius-control);
+  --radius-pill: var(--k-radius-pill);
+}
+
+@layer components {
+  .k-header {
+    background: var(--k-bg-glass);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--k-line);
+  }
+
+  .k-card {
+    background: var(--k-bg-elevated);
+    border-radius: var(--k-radius-card);
+    box-shadow: var(--k-shadow-card);
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+  }
+
+  .k-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--k-shadow-card-hover);
+  }
+
+  .k-overlay-panel {
+    background: var(--k-bg-elevated);
+    box-shadow: var(--k-shadow-overlay);
+  }
+
+  .k-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: var(--k-radius-pill);
+    padding: 0.35rem 0.85rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--k-ink-secondary);
+    background: transparent;
+    transition: background-color 0.15s ease, color 0.15s ease;
+    cursor: pointer;
+  }
+
+  .k-pill:hover {
+    background: var(--k-bg-muted);
+    color: var(--k-ink);
+  }
+
+  .k-pill-active {
+    background: var(--k-ink);
+    color: var(--k-bg-elevated);
+  }
+
+  .k-pill-active:hover {
+    background: var(--k-ink);
+    color: var(--k-bg-elevated);
+    opacity: 0.92;
+  }
+
+  .k-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: var(--k-radius-pill);
+    padding: 0.25rem 0.65rem;
+    font-size: 0.72rem;
+    color: var(--k-ink-secondary);
+    background: var(--k-bg-elevated);
+    border: 1px solid var(--k-line);
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+    cursor: pointer;
+  }
+
+  .k-chip:hover {
+    border-color: var(--k-line-strong);
+    color: var(--k-ink);
+  }
+
+  .k-chip-active {
+    border-color: transparent;
+    background: var(--k-accent-soft);
+    color: var(--k-accent);
+    font-weight: 500;
+  }
+
+  .k-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    border-radius: var(--k-radius-control);
+    border: 1px solid var(--k-line-strong);
+    background: var(--k-bg-elevated);
+    color: var(--k-ink-secondary);
+    padding: 0.38rem 0.75rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+    cursor: pointer;
+  }
+
+  .k-btn:hover:not(:disabled) {
+    background: var(--k-bg-muted);
+    color: var(--k-ink);
+  }
+
+  .k-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .k-btn-primary {
+    border-color: transparent;
+    background: var(--k-accent);
+    color: #fff;
+  }
+
+  .k-btn-primary:hover:not(:disabled) {
+    background: var(--k-accent-hover);
+    color: #fff;
+  }
+
+  .k-btn-saved {
+    border-color: transparent;
+    background: var(--k-accent-soft);
+    color: var(--k-accent);
+  }
+
+  .k-input {
+    border-radius: var(--k-radius-control);
+    border: 1px solid var(--k-line-strong);
+    background: var(--k-bg-elevated);
+    color: var(--k-ink);
+    padding: 0.4rem 0.7rem;
+    font-size: 0.78rem;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+
+  .k-input:focus {
+    border-color: var(--k-ink-secondary);
+  }
+
+  .k-input::placeholder {
+    color: var(--k-ink-muted);
+  }
+
+  .k-scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .k-scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
